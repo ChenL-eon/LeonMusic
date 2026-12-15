@@ -1,7 +1,7 @@
 {
   "name": "leonmusic",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.8.0",
   "type": "module",
   "description": "LeonMusic - a Rust-core music player built with Tauri v2 + Vue 3",
   "scripts": {
@@ -12,6 +12,7 @@
     "typecheck": "vue-tsc --noEmit",
     "test:contract": "node --test scripts/tests/track-source-contract.test.mjs",
     "test:stores": "node --test scripts/tests/player-lyrics-race.test.mjs scripts/tests/library-favorite-sync.test.mjs",
+    "test:sync": "node --test scripts/tests/account-sync-map.test.mjs",
     "tauri": "tauri",
     "desktop:dev": "tauri dev",
     "desktop:build": "tauri build",
