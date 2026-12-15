@@ -24,10 +24,9 @@ const library = useLibraryStore();
 const player = usePlayerStore();
 const ui = useUiStore();
 
-function playAll() {
+async function playAll() {
   if (!props.tracks.length) return;
-  void player.playTracks(props.tracks, 0);
-  ui.toast("已开始播放");
+  if (await player.playAllTracks(props.tracks)) ui.toast("已开始播放");
 }
 
 function playRow(t: Track) {
@@ -36,13 +35,16 @@ function playRow(t: Track) {
 }
 
 async function fav(t: Track) {
-  const on = await library.toggleFavorite(t);
-  ui.toast(on ? "已加入我喜欢的音乐" : "已取消喜欢", "success");
+  try {
+    const on = await library.toggleFavorite(t);
+    ui.toast(on ? "已加入我喜欢的音乐" : "已取消喜欢", "success");
+  } catch (e) {
+    ui.toast(e instanceof Error ? e.message : "收藏失败", "error");
+  }
 }
 
-function more(t: Track) {
-  void player.addToQueue([t], false);
-  ui.toast(`「${t.title}」已加入队列`);
+async function more(t: Track) {
+  if (await player.addToQueue([t], false)) ui.toast(`「${t.title}」已加入队列`);
 }
 </script>
 

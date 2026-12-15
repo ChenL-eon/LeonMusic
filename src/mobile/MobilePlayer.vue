@@ -64,7 +64,7 @@ async function toggleFav() {
 }
 
 async function fetchLyrics() {
-  await player.fetchRemoteLyrics();
+  if (!(await player.fetchRemoteLyrics())) return;
   ui.toast(player.lyrics.lines.length ? "已获取在线歌词" : "没有找到歌词", "info");
 }
 

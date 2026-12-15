@@ -61,8 +61,16 @@ async function del() {
 }
 
 async function addQueue(t: Track) {
-  await player.addToQueue([t], false);
-  ui.toast("已加入队列");
+  if (await player.addToQueue([t], false)) ui.toast("已加入队列");
+}
+
+async function toggleFav(t: Track) {
+  try {
+    const on = await library.toggleFavorite(t);
+    ui.toast(on ? "已加入我喜欢的音乐" : "已取消喜欢", "success");
+  } catch (e) {
+    ui.toast(e instanceof Error ? e.message : "收藏失败", "error");
+  }
 }
 
 /* ---------------- 右下角悬浮按钮：回到顶部 / 定位当前播放 ---------------- */
@@ -173,7 +181,7 @@ onUnmounted(() => clearTimeout(pulseTimer));
           <h1 class="page-title">{{ active.name }}</h1>
           <p class="page-sub">{{ active.trackCount }} 首 · 创建于 {{ new Date(active.createdAt).toLocaleDateString() }}</p>
           <div class="ops">
-            <button class="btn primary" :disabled="!tracks.length" @click="player.playList(tracks, 0)">
+            <button class="btn primary" :disabled="!tracks.length" @click="player.playAllTracks(tracks)">
               <Icon name="play" :size="15" filled /> 播放全部
             </button>
             <button class="btn ghost" @click="player.addToQueue(tracks, false)">
@@ -194,7 +202,7 @@ onUnmounted(() => clearTimeout(pulseTimer));
         :click-play="settings.isAndroid"
           empty-text="歌单还是空的，去本地音乐右键添加"
           @play="play"
-          @favorite="(t) => library.toggleFavorite(t)"
+          @favorite="toggleFav"
           @add-queue="addQueue"
           @add-playlist="addQueue"
           @remove="remove"

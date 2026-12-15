@@ -2,16 +2,18 @@
 /** 移动端「我的」：2×2 彩色快捷卡 + 可折叠歌单 + 账号/设置入口。
  *  账号卡显示真实登录账号（取第一个带 login 能力的插件）：
  *  已登录 = 真实头像 + 昵称；未登录 = 占位图标 + 「未登录」，点击进账号页。 */
-import { computed, onActivated, onMounted, ref } from "vue";
+import { computed, onActivated, onMounted, ref, watch } from "vue";
 
 import CoverArt from "@/components/CoverArt.vue";
 import Icon from "@/components/Icon.vue";
 import { plugins as pluginApi } from "@/api/ipc";
+import { useAccountSyncStore } from "@/stores/accountSync";
 import { useLibraryStore } from "@/stores/library";
 import { useSettingsStore } from "@/stores/settings";
 import { useUiStore } from "@/stores/ui";
 import type { Page } from "@/stores/ui";
-import type { PluginAccount } from "@/types";
+import { openPlaylistMenu } from "@/utils/playlistMenu";
+import type { PluginAccount, Playlist } from "@/types";
 
 const emit = defineEmits<{
   (e: "navigate", page: "home" | "search" | "favorites" | "me"): void;
@@ -22,6 +24,9 @@ const emit = defineEmits<{
 const library = useLibraryStore();
 const store = useSettingsStore();
 const ui = useUiStore();
+const sync = useAccountSyncStore();
+/** 与全局门禁一致：以 LeonMusic 同步账号的登录态为准 */
+const canOnline = computed(() => sync.loggedIn);
 
 const BLANK_ACCOUNT: PluginAccount = {
   loggedIn: false,
@@ -35,6 +40,11 @@ const account = ref<PluginAccount | null>(null);
 
 /** 与账号页同口径：插件没配 cookie 必然未登录，不浪费一次 IPC */
 async function loadAccount() {
+  // 未登录同步账号时不查插件账号（在线音源被锁住，避免绕过门禁发请求）
+  if (!sync.loggedIn) {
+    account.value = { ...BLANK_ACCOUNT };
+    return;
+  }
   const p = store.pluginList.find((x) => x.manifest.capabilities.includes("login"));
   if (!p) {
     account.value = null;
@@ -51,6 +61,9 @@ async function loadAccount() {
   }
 }
 
+// 登录 / 退出同步账号时刷新资料卡
+watch(canOnline, () => void loadAccount());
+
 onMounted(() => {
   if (!store.loaded) void store.init().then(loadAccount);
   else void loadAccount();
@@ -60,6 +73,20 @@ onMounted(() => {
 onActivated(() => {
   void loadAccount();
   void library.refreshCached();
+});
+
+/** 资料卡以 LeonMusic 同步账号为准；在线插件账号的昵称作为副标题补充 */
+const profileName = computed(() => {
+  if (sync.loggedIn) return sync.user?.username || "已登录";
+  return "未登录";
+});
+const profileSub = computed(() => {
+  const local = `本地已入库 ${library.tracks.length} 首`;
+  if (!canOnline.value) return `登录后使用在线音源 · ${local}`;
+  if (account.value?.loggedIn && account.value.nickname) {
+    return `${account.value.nickname} · ${local}`;
+  }
+  return `LeonMusic 同步账号 · ${local}`;
 });
 
 const expanded = ref(true);
@@ -108,6 +135,12 @@ function openPlaylist(id: string) {
   void library.openPlaylist(id);
   emit("open-sub", "playlist");
 }
+
+/** 触屏没有右键：点每行右侧的「⋯」弹出与桌面一致的歌单菜单（重命名/更新/删除） */
+function morePlaylist(e: MouseEvent, p: Playlist) {
+  // 固定在手指附近，避免贴边溢出：openPlaylistMenu 内部会按屏幕边界收拢
+  openPlaylistMenu(e, p);
+}
 </script>
 
 <template>
@@ -126,16 +159,16 @@ function openPlaylist(id: string) {
 
     <button class="profile m-card" @click="emit('open-sub', 'account')">
       <img
-        v-if="account?.loggedIn && account.avatarUrl"
+        v-if="canOnline && account?.loggedIn && account.avatarUrl"
         class="avatar-img"
         :src="account.avatarUrl"
         alt=""
         referrerpolicy="no-referrer"
       />
-      <span v-else class="avatar"><Icon name="music" :size="24" /></span>
+      <span v-else class="avatar"><Icon :name="canOnline ? 'music' : 'user'" :size="24" /></span>
       <span class="who">
-        <b>{{ account?.loggedIn ? account.nickname || "已登录" : "未登录" }}</b>
-        <small><i class="dot" /> 本地已入库 {{ library.tracks.length }} 首</small>
+        <b>{{ profileName }}</b>
+        <small><i class="dot" /> {{ profileSub }}</small>
       </span>
       <Icon name="chevron" :size="18" />
     </button>
@@ -178,14 +211,28 @@ function openPlaylist(id: string) {
     </div>
 
     <div v-if="expanded" class="pl-list m-card">
-      <button v-for="p in playlists" :key="p.id" class="pl" @click="openPlaylist(p.id)">
+      <div
+        v-for="p in playlists"
+        :key="p.id"
+        class="pl"
+        role="button"
+        tabindex="0"
+        @click="openPlaylist(p.id)"
+        @keyup.enter="openPlaylist(p.id)"
+      >
         <CoverArt :cover-path="p.coverPath" :cover-url="p.coverUrl" size="48px" radius="12px" class="pl-art" />
         <span class="pl-text">
           <b>{{ p.name }}</b>
           <small>{{ p.trackCount }} 首</small>
         </span>
-        <Icon name="chevron" :size="17" />
-      </button>
+        <button
+          class="pl-more m-icon"
+          aria-label="歌单操作"
+          @click.stop="morePlaylist($event, p)"
+        >
+          <Icon name="more" :size="18" />
+        </button>
+      </div>
       <div v-if="!playlists.length" class="pl-empty">还没有自建歌单，点右上角 + 新建一个</div>
     </div>
 
@@ -353,6 +400,15 @@ function openPlaylist(id: string) {
   width: 100%;
   padding: 8px;
   text-align: left;
+  color: var(--text-3);
+}
+.pl:active {
+  background: var(--hover);
+  border-radius: 12px;
+}
+.pl-more {
+  width: 36px;
+  height: 36px;
   color: var(--text-3);
 }
 .pl-art :deep(.cover) {

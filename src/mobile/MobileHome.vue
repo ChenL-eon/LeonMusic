@@ -2,16 +2,19 @@
 /** 移动端聚合首页：顶部 chip + 大搜索框 + 双封面卡 + 推荐歌曲流。
  *  数据全部来自现有 store / IPC，不新增接口；「电台」是本地曲库的另一种切片。
  *  「推荐」tab 在网易云登录后取每日推荐（与桌面首页同源），未登录回落本地最近播放。 */
-import { computed, onActivated, onMounted, ref } from "vue";
+import { computed, onActivated, onMounted, ref, watch } from "vue";
 
 import CoverArt from "@/components/CoverArt.vue";
 import Icon from "@/components/Icon.vue";
+import OnlineLockCard from "@/components/OnlineLockCard.vue";
 import MobileTrackRow from "@/mobile/MobileTrackRow.vue";
 import { plugins as pluginApi } from "@/api/ipc";
+import { useAccountSyncStore } from "@/stores/accountSync";
 import { useLibraryStore } from "@/stores/library";
 import { usePlayerStore } from "@/stores/player";
 import { useUiStore } from "@/stores/ui";
-import type { RecommendFeed, Track } from "@/types";
+import { ONLINE_LOGIN_TIP } from "@/utils/onlineAccess";
+import type { RecommendFeed, RemotePlaylistMeta, Track } from "@/types";
 
 const NETEASE = "netease";
 
@@ -23,19 +26,41 @@ const emit = defineEmits<{
 const library = useLibraryStore();
 const player = usePlayerStore();
 const ui = useUiStore();
+const sync = useAccountSyncStore();
+/** 在线音源门禁：未登录 LeonMusic 同步账号时只保留本地内容 */
+const canOnline = computed(() => sync.loggedIn);
 const tab = ref<"recommend" | "radio">("recommend");
 
-/** 云端每日推荐：null = 还没拉到（未登录 / 失败），此时回落本地切片。 */
+/** 云端推荐：null = 还没拉到（未登录 / 失败），此时回落本地切片。
+ *  网易云账号未绑定时接口仍返回「推荐新歌 / 个性推荐歌单」，同样展示。 */
 const remote = ref<RecommendFeed | null>(null);
+/** 官方排行榜（免登录可用，但同样以同步账号登录为前提） */
+const toplists = ref<RemotePlaylistMeta[]>([]);
+const openingId = ref("");
 let loadedAt = 0;
 const FEED_STALE_MS = 10 * 60 * 1000;
 
 async function loadFeed(silent = false) {
+  if (!canOnline.value) {
+    remote.value = null;
+    toplists.value = [];
+    loadedAt = 0;
+    return;
+  }
   try {
-    remote.value = await pluginApi.recommendFeed(NETEASE, 12);
+    // 推荐流与排行榜并行拉取；榜单失败不阻塞推荐
+    const [f, tl] = await Promise.all([
+      pluginApi.recommendFeed(NETEASE, 12),
+      pluginApi.toplists(NETEASE).catch(() => [] as RemotePlaylistMeta[]),
+    ]);
+    remote.value = f;
+    toplists.value = tl.slice(0, 12);
     loadedAt = Date.now();
   } catch {
-    if (!silent) remote.value = null; // 未登录 / 网络不通都按「用本地数据」处理
+    if (!silent) {
+      remote.value = null;
+      toplists.value = [];
+    }
   }
 }
 
@@ -44,15 +69,29 @@ onMounted(() => void loadFeed());
  * 数据超过 10 分钟时，切回首页静默补拉——登录完成回到首页必须能刷出推荐 */
 onActivated(() => {
   const fresh = loadedAt && Date.now() - loadedAt < FEED_STALE_MS;
-  if (!fresh || !remote.value?.loggedIn) void loadFeed(true);
+  if (!fresh || !remote.value?.tracks.length || !toplists.value.length) void loadFeed(true);
 });
 
-/** 登录且推荐有货时才启用云端流 */
+// 登录 / 退出同步账号时切换在线推荐：登录后自动拉取，退出后回到本地数据
+watch(canOnline, (on) => {
+  if (on) void loadFeed();
+  else {
+    remote.value = null;
+    toplists.value = [];
+    loadedAt = 0;
+  }
+});
+
+/** 云端曲目：只要有货就展示（网易云未绑定账号时是「推荐新歌」） */
 const remoteTracks = computed<Track[]>(() =>
-  remote.value?.loggedIn && remote.value.tracks.length
-    ? remote.value.tracks.slice(0, 10)
-    : [],
+  remote.value?.tracks.length ? remote.value.tracks.slice(0, 10) : [],
 );
+/** 云端推荐歌单：登录网易云后是每日推荐歌单，未绑定是「个性推荐歌单」 */
+const remotePlaylists = computed<RemotePlaylistMeta[]>(() => remote.value?.playlists ?? []);
+
+/** 未登录同步账号时只保留本地曲目，避免在线曲目出现在列表里却点播被拦 */
+const localFavorites = computed(() => library.favorites.filter((t) => t.source.kind === "local"));
+const localRecent = computed(() => library.recent.filter((t) => t.source.kind === "local"));
 
 /** 首页列表：优先每日推荐，没有再用最近播放 / 收藏 / 本地库补齐。 */
 const feed = computed<Track[]>(() => {
@@ -61,50 +100,97 @@ const feed = computed<Track[]>(() => {
     return groups.flat().filter((t) => !seen.has(t.id) && seen.add(t.id)).slice(0, 10);
   };
   if (tab.value === "recommend" && remoteTracks.value.length) return remoteTracks.value;
+  const recent = canOnline.value ? library.recent : localRecent.value;
+  const favs = canOnline.value ? library.favorites : localFavorites.value;
   return tab.value === "recommend"
-    ? pick(library.recent, library.favorites, library.tracks)
-    : pick(library.tracks, library.recent);
+    ? pick(recent, favs, library.tracks)
+    : pick(library.tracks, recent);
+});
+
+/** 「猜你喜欢」tile 的播放列表：登录后用全部收藏，未登录只用本地收藏 */
+const quickFavorites = computed<Track[]>(() => {
+  const favs = canOnline.value ? library.favorites : localFavorites.value;
+  return favs.length ? favs : feed.value;
 });
 
 const sectionTitle = computed(() => {
   if (tab.value === "radio") return "本地曲库";
-  return remoteTracks.value.length ? "每日推荐" : "为你推荐";
+  if (remoteTracks.value.length) return remote.value?.loggedIn ? "每日推荐" : "推荐新歌";
+  return "为你推荐";
 });
 
 /** 双封面卡：登录态下优先用每日推荐的云封面（coverUrl 可直接显示）；
  *  本地库歌曲的封面可能没扫描出来（coverPath 为空），只在未登录时兜底。 */
 const tileA = computed(
-  () => remoteTracks.value[0] ?? library.favorites[0] ?? library.recent[0] ?? library.tracks[0] ?? null,
+  () =>
+    remoteTracks.value[0] ??
+    (canOnline.value ? library.favorites[0] : localFavorites.value[0]) ??
+    (canOnline.value ? library.recent[0] : localRecent.value[0]) ??
+    library.tracks[0] ??
+    null,
 );
 const tileB = computed(
   () =>
     remoteTracks.value[1] ??
     library.tracks[library.tracks.length - 1] ??
-    library.recent[1] ??
+    (canOnline.value ? library.recent[1] : localRecent.value[1]) ??
     tileA.value,
 );
 
-const tileASub = computed(() =>
-  remoteTracks.value.length
-    ? "今日推荐"
-    : library.favorites.length
-      ? `${library.favorites.length} 首收藏`
-      : "从收藏开始",
+const tileASub = computed(() => {
+  if (remoteTracks.value.length) return remote.value?.loggedIn ? "今日推荐" : "推荐新歌";
+  const favCount = canOnline.value ? library.favorites.length : localFavorites.value.length;
+  return favCount ? `${favCount} 首收藏` : "从收藏开始";
+});
+const tileBSub = computed(() =>
+  remoteTracks.value.length ? (remote.value?.loggedIn ? "每日推荐" : "推荐新歌") : "本地曲库",
 );
-const tileBSub = computed(() => (remoteTracks.value.length ? "每日推荐" : "本地曲库"));
+
+function playCount(n: number): string {
+  if (n >= 100000000) return `${(n / 100000000).toFixed(1)}亿`;
+  if (n >= 10000) return `${Math.round(n / 10000)}万`;
+  return String(n);
+}
+
+/** 点推荐歌单 / 排行榜：拉详情直接开播（移动端不单独做歌单详情页） */
+async function openCloudPlaylist(p: RemotePlaylistMeta) {
+  if (openingId.value) return;
+  if (!canOnline.value) {
+    ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+    return;
+  }
+  openingId.value = p.id;
+  try {
+    const detail = await pluginApi.cloudPlaylist(NETEASE, p.id);
+    if (!detail.tracks.length) {
+      ui.toast("这个歌单还没有歌曲", "info");
+      return;
+    }
+    if (await player.playTracks(detail.tracks, 0)) ui.toast(`正在播放「${detail.name}」`);
+  } catch (e) {
+    ui.toast(e instanceof Error ? e.message : String(e), "error");
+  } finally {
+    openingId.value = "";
+  }
+}
 
 function playAll(list: Track[]) {
+  if (!canOnline.value) list = list.filter((t) => t.source.kind === "local");
   if (!list.length) {
-    ui.toast("还没有可播放的歌曲，先去在线搜索吧", "info");
+    ui.toast(
+      canOnline.value
+        ? "还没有可播放的歌曲，先去在线搜索吧"
+        : "本地曲库还没有歌曲，先去「本地音乐」导入吧",
+      "info",
+    );
     return;
   }
   void player.playTracks(list, 0);
 }
 
-function playRow(t: Track) {
+async function playRow(t: Track) {
   const i = feed.value.findIndex((x) => x.id === t.id);
-  void player.playTracks(feed.value, Math.max(0, i));
-  ui.toast("已开始播放");
+  if (await player.playTracks(feed.value, Math.max(0, i))) ui.toast("已开始播放");
 }
 
 async function fav(t: Track) {
@@ -117,10 +203,14 @@ async function fav(t: Track) {
   }
 }
 
-/** 私人FM：按账号口味推一批歌直接开播（未登录服务端只给试听）。 */
+/** 私人FM：按账号口味推一批歌直接开播（需要登录 LeonMusic 同步账号）。 */
 const fmLoading = ref(false);
 async function playFm() {
   if (fmLoading.value) return;
+  if (!canOnline.value) {
+    ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+    return;
+  }
   fmLoading.value = true;
   try {
     const tracks = await pluginApi.personalFm(NETEASE);
@@ -137,9 +227,8 @@ async function playFm() {
   }
 }
 
-function more(t: Track) {
-  void player.addToQueue([t], false);
-  ui.toast(`「${t.title}」已加入队列`);
+async function more(t: Track) {
+  if (await player.addToQueue([t], false)) ui.toast(`「${t.title}」已加入队列`);
 }
 </script>
 
@@ -164,8 +253,14 @@ function more(t: Track) {
       <span>搜索歌曲，歌手</span>
     </button>
 
+    <OnlineLockCard
+      v-if="!canOnline"
+      compact
+      description="在线搜索、每日推荐与私人 FM 需要登录 LeonMusic 同步账号；本地曲库与本地歌曲不受影响，可直接播放。"
+    />
+
     <div class="tiles">
-      <button class="tile" @click="playAll(library.favorites.length ? library.favorites : feed)">
+      <button class="tile" @click="playAll(quickFavorites)">
         <CoverArt
           :cover-path="tileA?.coverPath"
           :cover-url="tileA?.coverUrl"
@@ -198,7 +293,7 @@ function more(t: Track) {
       </button>
     </div>
 
-    <button class="fm-card" :disabled="fmLoading" @click="playFm">
+    <button v-if="canOnline" class="fm-card" :disabled="fmLoading" @click="playFm">
       <span class="fm-icon"><Icon name="radio" :size="20" /></span>
       <span class="fm-txt">
         <b>私人FM</b>
@@ -206,6 +301,54 @@ function more(t: Track) {
       </span>
       <Icon name="play" :size="16" filled class="fm-play" />
     </button>
+
+    <section v-if="canOnline && remotePlaylists.length" class="pl-block">
+      <div class="m-section">
+        <h2>{{ remote?.loggedIn ? "推荐歌单" : "个性推荐歌单" }}</h2>
+        <span class="pl-count">{{ remotePlaylists.length }} 个</span>
+      </div>
+      <div class="pl-scroll">
+        <button
+          v-for="p in remotePlaylists"
+          :key="p.id"
+          class="pl-card"
+          :disabled="openingId === p.id"
+          :title="p.name"
+          @click="openCloudPlaylist(p)"
+        >
+          <span class="pl-cover">
+            <CoverArt :cover-url="p.coverUrl" size="100%" radius="12px" />
+            <span v-if="openingId === p.id" class="pl-opening">解析中…</span>
+          </span>
+          <span class="pl-name">{{ p.name }}</span>
+          <span class="pl-sub">{{ playCount(p.playCount) }} 播放</span>
+        </button>
+      </div>
+    </section>
+
+    <section v-if="canOnline && toplists.length" class="pl-block">
+      <div class="m-section">
+        <h2>排行榜</h2>
+        <span class="pl-count">官方榜单</span>
+      </div>
+      <div class="pl-scroll">
+        <button
+          v-for="p in toplists"
+          :key="p.id"
+          class="pl-card"
+          :disabled="openingId === p.id"
+          :title="p.name"
+          @click="openCloudPlaylist(p)"
+        >
+          <span class="pl-cover">
+            <CoverArt :cover-url="p.coverUrl" size="100%" radius="12px" />
+            <span v-if="openingId === p.id" class="pl-opening">解析中…</span>
+          </span>
+          <span class="pl-name">{{ p.name }}</span>
+          <span class="pl-sub">{{ playCount(p.trackCount) }} 首</span>
+        </button>
+      </div>
+    </section>
 
     <div class="m-section">
       <h2>{{ sectionTitle }}</h2>
@@ -365,6 +508,68 @@ function more(t: Track) {
 .fm-play {
   color: var(--text-3);
   flex-shrink: 0;
+}
+.pl-block {
+  margin-top: 14px;
+}
+.pl-count {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.pl-scroll {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 2px 2px 6px;
+  margin: 0 -2px;
+  scrollbar-width: none;
+}
+.pl-scroll::-webkit-scrollbar {
+  display: none;
+}
+.pl-card {
+  flex: 0 0 116px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  text-align: left;
+}
+.pl-card:active {
+  transform: scale(0.97);
+}
+.pl-cover {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(128, 128, 128, 0.12);
+}
+.pl-cover :deep(.cover) {
+  box-shadow: none;
+}
+.pl-opening {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 11px;
+}
+.pl-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.pl-sub {
+  font-size: 11px;
+  color: var(--text-3);
 }
 .rows {
   display: flex;

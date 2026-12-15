@@ -1,23 +1,29 @@
 <script setup lang="ts">
 /** 在线音源搜索（走插件）。桌面首页已内置内联搜索，这里是兜底视图
  *  （views 映射里 `search` 键仍指向它）；移动端用独立的 MobileSearch。 */
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 
 import Icon from "@/components/Icon.vue";
+import OnlineLockCard from "@/components/OnlineLockCard.vue";
 import SourceSelect from "@/components/SourceSelect.vue";
 import TrackList from "@/components/TrackList.vue";
 import { plugins as pluginApi } from "@/api/ipc";
 import { errorText } from "@/api/ipc";
+import { useAccountSyncStore } from "@/stores/accountSync";
 import { useLibraryStore } from "@/stores/library";
 import { usePlayerStore } from "@/stores/player";
 import { useSettingsStore } from "@/stores/settings";
 import { useUiStore } from "@/stores/ui";
+import { ONLINE_LOGIN_TIP } from "@/utils/onlineAccess";
 import type { PluginInfo, Track } from "@/types";
 
 const player = usePlayerStore();
 const library = useLibraryStore();
 const settingsStore = useSettingsStore();
 const ui = useUiStore();
+const sync = useAccountSyncStore();
+/** 在线音源门禁：未登录 LeonMusic 同步账号时只显示锁定卡，不发搜索请求 */
+const canOnline = computed(() => sync.loggedIn);
 
 const keyword = ref("");
 /** 当前音源与首页 / 移动搜索页共享同一份 store 状态，切换处处同步。 */
@@ -83,6 +89,10 @@ function onSourceChange(id: string) {
 async function search(reset = true) {
   const q = keyword.value.trim();
   if (!q) return;
+  if (!canOnline.value) {
+    ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+    return;
+  }
   if (!activePlugin.value) {
     ui.toast("还没有可用的音源插件", "error");
     return;
@@ -111,15 +121,28 @@ async function loadMore() {
 }
 
 async function play(_t: Track, i: number) {
+  if (!canOnline.value) {
+    ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+    return;
+  }
   ui.toast("正在解析播放地址…");
   // 搜索结果还没入库，走对象路径；id 查询只对本地库有效
   await player.playTracks(results.value, i);
 }
 
-function addQueue(t: Track) {
-  void player.addToQueue([t], false);
-  ui.toast("已加入队列");
+async function addQueue(t: Track) {
+  if (await player.addToQueue([t], false)) ui.toast("已加入队列");
 }
+
+// 登录 / 退出同步账号时切换在线结果：登录后自动补搜当前关键词，退出后清空
+watch(canOnline, (on) => {
+  if (on) {
+    if (keyword.value.trim()) void search();
+  } else {
+    results.value = [];
+    page.value = 1;
+  }
+});
 
 async function fav(t: Track) {
   // 插件曲目直接红心到音源平台，不用先播放入库
@@ -162,6 +185,11 @@ async function fav(t: Track) {
       </button>
     </div>
 
+    <OnlineLockCard
+      v-if="!canOnline"
+      description="搜索、歌词与播放在线歌曲需要登录 LeonMusic 同步账号；本地曲库、歌单和本地歌曲不受影响。"
+    />
+    <template v-else>
     <div v-if="!enabledPlugins.length" class="empty">
       <div class="big">🔌</div>
       <div>还没有可用的音源插件</div>
@@ -195,6 +223,7 @@ async function fav(t: Track) {
         <button class="btn ghost" :disabled="loading" @click="loadMore">加载更多</button>
       </div>
     </div>
+    </template>
   </div>
 </template>
 

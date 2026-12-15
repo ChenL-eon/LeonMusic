@@ -59,13 +59,16 @@ function play(_t: Track, i: number) {
 }
 
 async function fav(t: Track) {
-  const on = await library.toggleFavorite(t);
-  ui.toast(on ? "已喜欢" : "已取消", "success");
+  try {
+    const on = await library.toggleFavorite(t);
+    ui.toast(on ? "已喜欢" : "已取消", "success");
+  } catch (e) {
+    ui.toast(e instanceof Error ? e.message : "收藏失败", "error");
+  }
 }
 
-function addQueue(t: Track) {
-  void player.addToQueue([t], false);
-  ui.toast("已加入队列");
+async function addQueue(t: Track) {
+  if (await player.addToQueue([t], false)) ui.toast("已加入队列");
 }
 
 function addPlaylist(t: Track) {

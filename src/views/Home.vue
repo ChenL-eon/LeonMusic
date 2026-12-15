@@ -4,25 +4,31 @@
  *  登录后是每日推荐歌单 ∪ 个性推荐歌单 + 每日推荐歌曲；
  *  未登录只有个性推荐歌单（免登录接口），歌曲流退到最近播放。
  *  搜索在本页内联完成（防抖 400ms），不再跳独立搜索页。 */
-import { computed, onActivated, onMounted, ref } from "vue";
+import { computed, onActivated, onMounted, ref, watch } from "vue";
 
 import CoverArt from "@/components/CoverArt.vue";
 import Icon from "@/components/Icon.vue";
+import OnlineLockCard from "@/components/OnlineLockCard.vue";
 import SourceSelect from "@/components/SourceSelect.vue";
 import TrackList from "@/components/TrackList.vue";
 import { errorText, plugins as pluginApi } from "@/api/ipc";
+import { useAccountSyncStore } from "@/stores/accountSync";
 import { useLibraryStore } from "@/stores/library";
 import { usePlayerStore } from "@/stores/player";
 import { useSettingsStore } from "@/stores/settings";
 import { useUiStore } from "@/stores/ui";
+import { ONLINE_LOGIN_TIP } from "@/utils/onlineAccess";
 import type { RecommendFeed, RemotePlaylistMeta, Track } from "@/types";
 
 const NETEASE = "netease";
 
 const ui = useUiStore();
+const sync = useAccountSyncStore();
 const library = useLibraryStore();
 const player = usePlayerStore();
 const settingsStore = useSettingsStore();
+/** 在线音源门禁：未登录 LeonMusic 同步账号时只保留本地内容 */
+const canOnline = computed(() => sync.loggedIn);
 
 /** 首页内联搜索的音源可切换。推荐流 / 排行榜仍固定走网易云（那是账号相关
  *  能力），只有搜索这条路径支持 QQ 音乐。按 capabilities 动态列源，
@@ -54,15 +60,29 @@ const loadError = ref("");
 const openingId = ref("");
 
 const songList = computed<Track[]>(() =>
-  feed.value?.loggedIn && feed.value.tracks.length ? feed.value.tracks : library.recent,
+  feed.value?.tracks.length ? feed.value.tracks : library.recent,
 );
-const songTitle = computed(() =>
-  feed.value?.loggedIn ? "每日推荐歌曲" : "最近播放",
+const songTitle = computed(() => {
+  if (!feed.value?.tracks.length) return "最近播放";
+  return feed.value.loggedIn ? "每日推荐歌曲" : "推荐新歌";
+});
+
+/** 未登录同步账号时首页只展示本地曲目的最近播放（在线曲目不可播放） */
+const localRecent = computed(() =>
+  library.recent.filter((t) => t.source.kind === "local").slice(0, 12),
 );
 
 let loadedAt = 0;
 const FEED_STALE_MS = 10 * 60 * 1000;
 async function load(silent = false) {
+  if (!canOnline.value) {
+    feed.value = null;
+    toplists.value = [];
+    loadError.value = "";
+    loading.value = false;
+    loadedAt = 0;
+    return;
+  }
   if (!silent) {
     loading.value = true;
     loadError.value = "";
@@ -91,9 +111,12 @@ onMounted(async () => {
   void load();
 });
 /* 页面被 KeepAlive 缓存后切回首页不再重挂载：内容秒出，
-   超过 10 分钟才静默补一次推荐，不闪加载态。 */
+   超过 10 分钟、或上次没拉到推荐 / 榜单时才静默补一次，不闪加载态。 */
 onActivated(() => {
-  if (loadedAt && Date.now() - loadedAt > FEED_STALE_MS && !loading.value) void load(true);
+  if (!canOnline.value || loading.value) return;
+  const fresh = loadedAt && Date.now() - loadedAt < FEED_STALE_MS;
+  const hasFeed = !!feed.value?.tracks.length && !!toplists.value.length;
+  if (!fresh || !hasFeed) void load(true);
 });
 
 // ---------------------------------------------------------------------------
@@ -123,6 +146,11 @@ function onSearchInput() {
 async function runSearch() {
   const kw = q.value.trim();
   if (!kw) return;
+  if (!canOnline.value) {
+    results.value = [];
+    searching.value = false;
+    return;
+  }
   if (debounceTimer !== null) {
     window.clearTimeout(debounceTimer);
     debounceTimer = null;
@@ -154,6 +182,18 @@ function clearSearch() {
   }
 }
 
+// 同步账号登录 / 退出时切换在线内容：登录后自动拉推荐，退出后清空并回到本地视图
+watch(canOnline, (on) => {
+  if (on) {
+    void load();
+    // 登录时搜索框里已有完整关键词（例如退出前没清掉）：顺手补搜一次
+    if (q.value.trim()) void runSearch();
+  } else {
+    clearSearch();
+    void load(); // 未登录分支会清空推荐 / 榜单并复位加载状态
+  }
+});
+
 function playResult(_t: Track, i: number) {
   playTracks(results.value, i);
 }
@@ -168,24 +208,26 @@ async function fav(t: Track) {
   }
 }
 
-function addQueue(t: Track) {
-  void player.addToQueue([t], false);
-  ui.toast("已加入队列");
+async function addQueue(t: Track) {
+  if (await player.addToQueue([t], false)) ui.toast("已加入队列");
 }
 
-function playTracks(list: Track[], i = 0) {
+async function playTracks(list: Track[], i = 0) {
   if (!list.length) {
     ui.toast("还没有可播放的歌曲", "info");
     return;
   }
-  void player.playTracks(list, i);
-  ui.toast("已开始播放");
+  if (await player.playTracks(list, i)) ui.toast("已开始播放");
 }
 
-/** 私人FM：拉一批口味推荐直接开播。未登录也能试（服务端只给 1 首试听）。 */
+/** 私人FM：拉一批口味推荐直接开播。需要登录 LeonMusic 同步账号。 */
 const fmLoading = ref(false);
 async function playFm() {
   if (fmLoading.value) return;
+  if (!canOnline.value) {
+    ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+    return;
+  }
   fmLoading.value = true;
   try {
     const tracks = await pluginApi.personalFm(NETEASE);
@@ -204,6 +246,10 @@ async function playFm() {
 
 async function openCloudPlaylist(p: RemotePlaylistMeta) {
   if (openingId.value) return;
+  if (!canOnline.value) {
+    ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+    return;
+  }
   openingId.value = p.id;
   try {
     const detail = await pluginApi.cloudPlaylist(NETEASE, p.id);
@@ -235,7 +281,13 @@ function playCount(n: number): string {
           首页<span v-if="feed?.loggedIn && feed.nickname" class="hi">，{{ feed.nickname }}</span>
         </h1>
         <p class="page-sub">
-          {{ feed?.loggedIn ? "根据你的听歌口味生成的每日推荐" : "登录网易云账号后，这里会变成你的每日推荐" }}
+          {{
+            !canOnline
+              ? "登录后使用在线推荐与搜索；本地歌曲可直接播放"
+              : feed?.loggedIn
+                ? "根据你的听歌口味生成的每日推荐"
+                : "登录网易云账号后，这里会变成你的每日推荐"
+          }}
         </p>
       </div>
       <div class="search-box">
@@ -243,7 +295,8 @@ function playCount(n: number): string {
         <input
           v-model="q"
           class="search-input"
-          placeholder="搜索歌曲、歌手、专辑"
+          :placeholder="canOnline ? '搜索歌曲、歌手、专辑' : '登录后使用在线搜索'"
+          :disabled="!canOnline"
           spellcheck="false"
           @input="onSearchInput"
           @keyup.enter="runSearch"
@@ -263,7 +316,38 @@ function playCount(n: number): string {
 
     <!-- 内容滚动区：推荐内容长了以后在这里上下滚，页头和搜索框保持不动 -->
     <div class="body scroll">
-      <div v-if="loading && !feed" class="dim pad">正在获取推荐…</div>
+      <!-- 未登录同步账号：在线音源全部锁住，只保留本地最近播放 -->
+      <template v-if="!canOnline">
+        <OnlineLockCard />
+        <section v-if="localRecent.length" class="sec">
+          <div class="sec-head">
+            <h2>最近播放</h2>
+          </div>
+          <div class="rows">
+            <button
+              v-for="(t, i) in localRecent"
+              :key="t.id"
+              class="row"
+              :class="{ current: player.snap.track?.id === t.id }"
+              @click="playTracks(localRecent, i)"
+            >
+              <CoverArt :cover-path="t.coverPath" :cover-url="t.coverUrl" size="42px" radius="10px" />
+              <span class="row-text">
+                <b>{{ t.title }}</b>
+                <small>{{ t.artist }}<template v-if="t.album"> · {{ t.album }}</template></small>
+              </span>
+              <span class="row-dur mono">{{
+                t.durationMs ? `${Math.floor(t.durationMs / 60000)}:${String(Math.floor((t.durationMs % 60000) / 1000)).padStart(2, "0")}` : ""
+              }}</span>
+              <Icon name="play" :size="15" class="row-go" />
+            </button>
+          </div>
+        </section>
+        <div v-else class="dim pad">本地曲库还没有歌曲——可以到「曲库」导入本地音乐后直接播放。</div>
+      </template>
+
+      <template v-else>
+        <div v-if="loading && !feed" class="dim pad">正在获取推荐…</div>
       <div v-else-if="loadError && !feed" class="notice">
         <Icon name="plug" :size="16" />
         <div>
@@ -327,7 +411,7 @@ function playCount(n: number): string {
         <section v-if="toplists.length" class="sec">
           <div class="sec-head">
             <h2>排行榜</h2>
-            <span class="dim">官方榜单 · 免登录可用</span>
+            <span class="dim">官方榜单 · 每日更新</span>
           </div>
           <div class="pl-grid toplist-grid">
             <button
@@ -397,6 +481,7 @@ function playCount(n: number): string {
           登录后可同步账号歌单与「我喜欢的音乐」：
           <button class="link" @click="ui.go('account')">去账号页</button>
         </p>
+      </template>
       </template>
     </div>
   </div>

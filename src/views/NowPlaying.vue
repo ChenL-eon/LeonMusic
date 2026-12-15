@@ -15,6 +15,7 @@ import { useLibraryStore } from "@/stores/library";
 import { usePlayerStore } from "@/stores/player";
 import { useSettingsStore } from "@/stores/settings";
 import { useUiStore } from "@/stores/ui";
+import { onlineAllowed, ONLINE_LOGIN_TIP } from "@/utils/onlineAccess";
 import { errorText, plugins as pluginsApi } from "@/api/ipc";
 import { qualityTag } from "@/types";
 
@@ -125,6 +126,10 @@ const similarLoading = ref(false);
 async function loadSimilar() {
   const t = track.value;
   if (!t || similarLoading.value) return;
+  if (!onlineAllowed()) {
+    ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+    return;
+  }
   similarLoading.value = true;
   try {
     if (t.source.kind !== "plugin" || !t.pluginTrackId) {
@@ -143,8 +148,9 @@ async function loadSimilar() {
       ui.toast("相似歌曲都已经在队列里了", "info");
       return;
     }
-    await player.addToQueue(fresh, false);
-    ui.toast(`已把 ${fresh.length} 首相似歌曲加进队列`);
+    if (await player.addToQueue(fresh, false)) {
+      ui.toast(`已把 ${fresh.length} 首相似歌曲加进队列`);
+    }
   } catch (e) {
     ui.toast(errorText(e), "error");
   } finally {
@@ -153,7 +159,7 @@ async function loadSimilar() {
 }
 
 async function loadOnlineLyrics() {
-  await player.fetchRemoteLyrics();
+  if (!(await player.fetchRemoteLyrics())) return;
   ui.toast(
     player.lyrics.lines.length ? "已获取在线歌词" : "没有找到歌词",
     player.lyrics.lines.length ? "success" : "info",

@@ -13,6 +13,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import { EVT, on, player, plugins as pluginApi, settings as settingsApi } from "@/api/ipc";
 import { useUiStore } from "@/stores/ui";
+import { onlineAllowed } from "@/utils/onlineAccess";
 import {
   emptyLyrics,
   emptySnapshot,
@@ -63,6 +64,9 @@ async function vipTrialHint(track: Track): Promise<string> {
 }
 
 export const usePlayerStore = defineStore("player", () => {
+  const ui = useUiStore();
+  /** 在线播放被未登录门禁拦下的曲目 id：快照每 120ms 推一次，只提示一次。 */
+  let lockedOnlineId = "";
   const snap = ref<PlayerSnapshot>(emptySnapshot());
   const queue = ref<QueueSnapshot>({ items: [], current: null, repeat: "all", shuffle: false });
   const lyrics = ref<Lyrics>(emptyLyrics());
@@ -190,9 +194,19 @@ export const usePlayerStore = defineStore("player", () => {
   // ---- 事件订阅 ----
   const unlisteners: UnlistenFn[] = [];
 
+  /** 未登录同步账号时拦截在线播放（本地曲目照常）。 */
+  function denyOnlinePlay(title?: string): void {
+    const who = title ? `《${title}》` : "";
+    ui.toast(`${who}在线歌曲需要登录 LeonMusic 同步账号后播放`, "error", { strong: true });
+  }
+
+  /** 把可能越界的起始位置收进 [0, len) */
+  function clampIndex(index: number, len: number): number {
+    return Math.max(0, Math.min(index, len - 1));
+  }
+
   async function init() {
     if (ready.value) return;
-    const ui = useUiStore();
 
     const [s, q, p] = await Promise.all([
       player.snapshot(),
@@ -212,6 +226,20 @@ export const usePlayerStore = defineStore("player", () => {
         }
         const prevId = snap.value.track?.id;
         snap.value = payload;
+        // 在线音源登录门禁：未登录同步账号时，如果还有在线曲目被继续播放
+        // （退出登录时正在播、或自动切到下一首在线曲），立即停掉并提示。
+        const tp = payload.track;
+        if (tp?.source.kind === "plugin" && !onlineAllowed()) {
+          if (payload.status === "playing" || payload.status === "buffering") {
+            if (lockedOnlineId !== tp.id) {
+              lockedOnlineId = tp.id;
+              denyOnlinePlay(tp.title);
+            }
+            void player.stop();
+          }
+        } else {
+          lockedOnlineId = "";
+        }
         if (payload.track?.id && payload.track.id !== prevId) {
           void loadLyrics();
         }
@@ -309,6 +337,7 @@ export const usePlayerStore = defineStore("player", () => {
     // 事实上没人会去找，于是「这个播放器没歌词」。
     const t = snap.value.track;
     if (local.lines.length || t?.source.kind !== "plugin") return;
+    if (!onlineAllowed()) return;
     if (lyricsAutoFetch === t.id) return;
     lyricsAutoFetch = t.id;
     try {
@@ -361,15 +390,34 @@ export const usePlayerStore = defineStore("player", () => {
   async function setShuffle(on: boolean) {
     await player.setShuffle(on);
   }
-  async function playTrack(t: Track) {
+  async function playTrack(t: Track): Promise<boolean> {
+    if (t.source.kind === "plugin" && !onlineAllowed()) {
+      denyOnlinePlay(t.title);
+      return false;
+    }
     await player.playTrack(t.id);
+    return true;
   }
-  async function playList(tracks: Track[], index = 0) {
-    if (!tracks.length) return;
+  /** 返回是否真的发起了播放（未登录时在线曲目会被拦截 / 过滤，页面据此决定成功提示） */
+  async function playList(tracks: Track[], index = 0): Promise<boolean> {
+    if (!tracks.length) return false;
+    let list = tracks;
+    let at = index;
+    if (!onlineAllowed()) {
+      const start = clampIndex(index, tracks.length);
+      const target = tracks[start];
+      if (target.source.kind === "plugin") {
+        denyOnlinePlay(target.title);
+        return false;
+      }
+      list = tracks.filter((t) => t.source.kind !== "plugin");
+      at = tracks.slice(0, start).filter((t) => t.source.kind !== "plugin").length;
+    }
     await player.playQueue(
-      tracks.map((t) => t.id),
-      index,
+      list.map((t) => t.id),
+      at,
     );
+    return true;
   }
   /**
    * 用曲目对象整体替换队列。
@@ -377,27 +425,70 @@ export const usePlayerStore = defineStore("player", () => {
    * 搜索结果的在线曲目还没入库，`playList` 走的 id 查询会直接查不到，
    * 所以这条路必须把对象本身传下去。
    */
-  async function playTracks(tracks: Track[], index = 0) {
-    if (!tracks.length) return;
-    await player.playTracks(tracks, index);
+  async function playTracks(tracks: Track[], index = 0): Promise<boolean> {
+    if (!tracks.length) return false;
+    let list = tracks;
+    let at = index;
+    if (!onlineAllowed()) {
+      const start = clampIndex(index, tracks.length);
+      const target = tracks[start];
+      if (target.source.kind === "plugin") {
+        denyOnlinePlay(target.title);
+        return false;
+      }
+      // 起始曲目是本地曲目：只播列表里的本地曲目，在线曲目跳过并保持起始位置
+      at = tracks.slice(0, start).filter((t) => t.source.kind !== "plugin").length;
+      list = tracks.filter((t) => t.source.kind !== "plugin");
+    }
+    await player.playTracks(list, at);
+    return true;
   }
-  async function addToQueue(tracks: Track[], playNext = false) {
-    const localIds = tracks.filter((t) => t.source.kind === "local").map((t) => t.id);
-    const remote = tracks.filter((t) => t.source.kind !== "local");
+  /**
+   * 「播放全部」场景：未登录时跳过列表里的在线曲目，只播本地曲目；
+   * 一首本地都没有时才按门禁提示（否则列表第一首是在线歌，点「播放全部」
+   * 会直接被拒，明明后面还有本地歌却播不了）。
+   */
+  async function playAllTracks(tracks: Track[]): Promise<boolean> {
+    if (!tracks.length) return false;
+    if (onlineAllowed()) return playList(tracks, 0);
+    const local = tracks.filter((t) => t.source.kind === "local");
+    if (local.length) return playList(local, 0);
+    return playList(tracks, 0);
+  }
+  /** 返回是否至少加入了一首（未登录时在线曲目会被跳过，页面据此决定是否提示成功） */
+  async function addToQueue(tracks: Track[], playNext = false): Promise<boolean> {
+    let list = tracks;
+    if (!onlineAllowed()) {
+      list = tracks.filter((t) => t.source.kind === "local");
+      if (!list.length) {
+        if (tracks.length) denyOnlinePlay(tracks[0]?.title);
+        return false;
+      }
+    }
+    const localIds = list.filter((t) => t.source.kind === "local").map((t) => t.id);
+    const remote = list.filter((t) => t.source.kind !== "local");
     if (localIds.length) await player.addToQueue(localIds, playNext);
     if (remote.length) await player.addTracksToQueue(remote, playNext);
+    return true;
   }
-  async function fetchRemoteLyrics() {
+  async function fetchRemoteLyrics(): Promise<boolean> {
     // 手动获取同样要防过期：A 的请求晚于切到 B 返回时不能覆盖 B 的歌词。
     // 自增代次还会让仍在飞的自动远端响应失效（它检测到代次变了会放弃提交）。
+    if (!onlineAllowed()) {
+      ui.toast("在线歌词需要登录 LeonMusic 同步账号后使用", "error", { strong: true });
+      return false;
+    }
     const seq = ++lyricsSeq;
     const wantId = snap.value.track?.id;
     try {
       const remote = await player.fetchRemoteLyrics();
-      if (seq !== lyricsSeq || !wantId || snap.value.track?.id !== wantId) return;
+      // 已切到别的歌 / 有更新的歌词请求：旧响应作废，也不算「成功获取」
+      if (seq !== lyricsSeq || !wantId || snap.value.track?.id !== wantId) return false;
       lyrics.value = remote;
+      return true;
     } catch {
       /* 没有就算了 */
+      return false;
     }
   }
 
@@ -429,6 +520,7 @@ export const usePlayerStore = defineStore("player", () => {
     playTrack,
     playList,
     playTracks,
+    playAllTracks,
     addToQueue,
     fetchRemoteLyrics,
   };

@@ -129,6 +129,8 @@ function localTrack(id) {
 
 function freshStore() {
   setActivePinia(createPinia());
+  // 本文件测的是「已登录同步账号」时红心与云端对齐；未登录门禁另行处理
+  load("src/utils/onlineAccess.ts").setOnlineAccess(true);
   favRows = [];
   trackRows = new Map();
   cloudLiked = new Map();

@@ -32,6 +32,7 @@ import type {
   RepeatMode,
   ScanSummary,
   Settings,
+  SyncPlaylist,
   Track,
   UserPlaylists,
 } from "@/types";
@@ -242,6 +243,31 @@ export const settings = {
   setBackgroundImage: (data: string) => invoke<Settings>("app_set_background_image", { data }),
   /** 删除已保存的背景图 */
   clearBackgroundImage: () => invoke<Settings>("app_clear_background_image"),
+};
+
+/** 与 LeonMusic Web 共用的账号同步（Rust 侧 HTTP 转发，绕开 WebView CORS / 混合内容限制） */
+export interface SyncHttpResponse {
+  status: number;
+  body: unknown;
+}
+
+export const accountSync = {
+  request: (
+    method: "GET" | "POST" | "DELETE",
+    url: string,
+    token?: string | null,
+    body?: unknown,
+  ) =>
+    invoke<SyncHttpResponse>("sync_request", {
+      method,
+      url,
+      token: token ?? null,
+      body: body ?? null,
+    }),
+  exportPlaylists: () => invoke<SyncPlaylist[]>("sync_export_playlists"),
+  importPlaylists: (playlists: SyncPlaylist[]) =>
+    invoke<void>("sync_import_playlists", { playlists }),
+  exportOnlineTracks: () => invoke<Track[]>("sync_export_online_tracks"),
 };
 
 /** 与插件无关的网络辅助（宿主命令） */

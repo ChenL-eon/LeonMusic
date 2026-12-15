@@ -134,6 +134,15 @@ export interface Playlist {
   system: boolean;
 }
 
+/** 账号同步用的歌单：trackIds 为原始 id 字符串，可能包含其它设备才有的曲目 id */
+export interface SyncPlaylist {
+  id: string;
+  name: string;
+  trackIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface PluginConfigField {
   key: string;
   label: string;

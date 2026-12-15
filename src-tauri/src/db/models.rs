@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::{now_ms, Db};
 use crate::error::{AppError, AppResult};
-use crate::models::{Playlist, RepeatMode, Track, TrackSource};
+use crate::models::{Playlist, RepeatMode, SyncPlaylist, Track, TrackSource};
 
 fn row_to_track(r: &Row<'_>) -> rusqlite::Result<Track> {
     let kind: String = r.get("source_kind")?;
@@ -544,6 +544,155 @@ impl Db {
                 params![playlist_id, now],
             )?;
             Ok(())
+        })
+    }
+
+    /// 账号同步导出：只导出用户歌单（system = 0），trackIds 保留原始字符串
+    /// （包括其他设备写入、本机曲库不存在的 id，原样回传避免丢数据）。
+    pub fn sync_export_playlists(&self) -> AppResult<Vec<SyncPlaylist>> {
+        self.with(|c| {
+            let mut out = Vec::new();
+            let rows = {
+                let mut stmt = c.prepare(
+                    "SELECT id, name, created_at, updated_at FROM playlists
+                     WHERE system = 0 ORDER BY created_at",
+                )?;
+                let mapped = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?;
+                let mut v = Vec::new();
+                for row in mapped {
+                    v.push(row?);
+                }
+                v
+            };
+            for (id, name, created_at, updated_at) in rows {
+                let mut stmt = c.prepare(
+                    "SELECT track_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position",
+                )?;
+                let ids = stmt
+                    .query_map(params![&id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                out.push(SyncPlaylist {
+                    id,
+                    name,
+                    track_ids: ids,
+                    created_at,
+                    updated_at,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// 账号同步导入：用远端快照整体替换本机用户歌单（系统歌单与本地文件不动）。
+    /// 跨设备 id 原样写入 playlist_tracks；曲库查询走 JOIN tracks，未知 id 自然隐藏。
+    pub fn sync_import_playlists(&self, lists: &[SyncPlaylist]) -> AppResult<()> {
+        let now = now_ms();
+        self.tx(|tx| {
+            let existing = {
+                let mut stmt = tx.prepare("SELECT id FROM playlists WHERE system = 0")?;
+                let ids = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                ids
+            };
+            for old in existing {
+                if lists.iter().any(|p| p.id == old) {
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+                    params![&old],
+                )?;
+                tx.execute("DELETE FROM playlists WHERE id = ?1", params![&old])?;
+            }
+            for p in lists {
+                let id = p.id.trim();
+                if id.is_empty() || id == "favorites" {
+                    continue;
+                }
+                let name = if p.name.trim().is_empty() {
+                    "未命名歌单"
+                } else {
+                    p.name.trim()
+                };
+                let created = if p.created_at > 0 { p.created_at } else { now };
+                let updated = if p.updated_at > 0 { p.updated_at } else { now };
+                // 保留已有行的封面 / remoteKey，只更新名称与时间并强制非系统
+                let existed = tx
+                    .query_row(
+                        "SELECT system FROM playlists WHERE id = ?1",
+                        params![id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                if existed == Some(1) {
+                    continue;
+                }
+                if existed.is_some() {
+                    tx.execute(
+                        "UPDATE playlists SET name = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![id, name, updated],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO playlists (id, name, system, created_at, updated_at)
+                         VALUES (?1, ?2, 0, ?3, ?4)",
+                        params![id, name, created, updated],
+                    )?;
+                }
+                tx.execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+                    params![id],
+                )?;
+                for (i, tid) in p.track_ids.iter().enumerate() {
+                    if tid.trim().is_empty() {
+                        continue;
+                    }
+                    tx.execute(
+                        "INSERT OR IGNORE INTO playlist_tracks
+                            (playlist_id, track_id, position, added_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![id, tid, i as i64, updated],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// 账号同步导出：收藏或用户歌单引用到的插件（在线）曲目元数据。
+    pub fn sync_export_plugin_tracks(&self) -> AppResult<Vec<Track>> {
+        self.with(|c| {
+            let cols = TRACK_COLS
+                .split(", ")
+                .map(|col| format!("t.{col}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT {cols} FROM tracks t
+                 WHERE t.source_kind = 'plugin'
+                   AND (t.id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id = 'favorites')
+                        OR t.id IN (
+                            SELECT pt.track_id FROM playlist_tracks pt
+                            JOIN playlists p ON p.id = pt.playlist_id
+                            WHERE p.system = 0
+                        ))
+                 ORDER BY t.added_at DESC, t.id"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map([], row_to_track)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
         })
     }
 
@@ -1325,5 +1474,150 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn sync_playlist_import_export_preserves_raw_ids_and_system_favorites() {
+        let (dir, db) = temp_db("sync-playlists");
+        let ne = TrackSource::Plugin {
+            plugin_id: "netease".into(),
+        };
+        let qq = TrackSource::Plugin {
+            plugin_id: "qq".into(),
+        };
+        db.upsert_track(&make_track("netease:1", ne.clone(), None)).unwrap();
+        db.upsert_track(&make_track("netease:qq:mid", ne, None)).unwrap();
+        db.upsert_track(&make_track("qq:2", qq, None)).unwrap();
+        db.upsert_track(&make_track("local:1", TrackSource::Local, None)).unwrap();
+
+        let pl = db.create_playlist("我的歌单").unwrap();
+        db.add_to_playlist(&pl.id, &["netease:1".into(), "netease:qq:mid".into()])
+            .unwrap();
+        db.add_to_playlist("favorites", &["netease:1".into(), "local:1".into()])
+            .unwrap();
+        db.set_playlist_cover_url(&pl.id, Some("https://example.com/c.jpg"))
+            .unwrap();
+        db.set_playlist_remote_key(&pl.id, Some("netease:123")).unwrap();
+
+        let exported = db.sync_export_playlists().unwrap();
+        assert_eq!(exported.len(), 1, "系统歌单不导出");
+        assert_eq!(exported[0].id, pl.id);
+        assert_eq!(
+            exported[0].track_ids,
+            vec!["netease:1", "netease:qq:mid"],
+            "原始 track id 原样导出"
+        );
+
+        // 远端快照：pl 改名并调整顺序（含本机不存在的跨端 id）；新增 p_remote；
+        // 本机之后新建的 pl2 不在快照里，应被移除；伪装成 favorites 的条目跳过。
+        let pl2 = db.create_playlist("仅本机").unwrap();
+        db.add_to_playlist(&pl2.id, &["local:1".into()]).unwrap();
+        let remote = vec![
+            SyncPlaylist {
+                id: pl.id.clone(),
+                name: "远端歌单".into(),
+                track_ids: vec!["qq:2".into(), "handle:unknown".into(), "netease:1".into()],
+                created_at: 0,
+                updated_at: 999,
+            },
+            SyncPlaylist {
+                id: "p_remote".into(),
+                name: "另一台设备的歌单".into(),
+                track_ids: vec!["ne:9".into()],
+                created_at: 5,
+                updated_at: 6,
+            },
+            SyncPlaylist {
+                id: "favorites".into(),
+                name: "伪收藏".into(),
+                track_ids: vec!["local:1".into()],
+                created_at: 1,
+                updated_at: 1,
+            },
+        ];
+        db.sync_import_playlists(&remote).unwrap();
+
+        let after = db.sync_export_playlists().unwrap();
+        assert!(
+            after.iter().any(|p| p.id == pl.id && p.name == "远端歌单"),
+            "已有歌单改名生效"
+        );
+        assert!(
+            after.iter().any(|p| p.id == "p_remote" && p.track_ids == vec!["ne:9"]),
+            "新歌单写入（含跨端 id 原样）"
+        );
+        assert!(
+            !after.iter().any(|p| p.id == pl2.id),
+            "远端已不存在的用户歌单必须移除"
+        );
+        assert!(
+            !after.iter().any(|p| p.id == "favorites"),
+            "系统歌单不会变成用户歌单"
+        );
+        let p1 = after.iter().find(|p| p.id == pl.id).unwrap();
+        assert_eq!(
+            p1.track_ids,
+            vec!["qq:2", "handle:unknown", "netease:1"],
+            "曲目顺序与未知 id 原样保留"
+        );
+        assert_eq!(p1.created_at, exported[0].created_at, "创建时间不因导入改变");
+
+        let listed = db.list_playlists().unwrap();
+        let meta = listed.iter().find(|p| p.id == pl.id).unwrap();
+        assert_eq!(meta.cover_url.as_deref(), Some("https://example.com/c.jpg"));
+        assert_eq!(meta.remote_key.as_deref(), Some("netease:123"));
+
+        let fav_ids = db.favorite_ids().unwrap();
+        assert_eq!(
+            fav_ids,
+            vec!["netease:1", "local:1"],
+            "系统收藏歌单不被远端覆盖"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_export_plugin_tracks_only_includes_referenced_online_tracks() {
+        let (dir, db) = temp_db("sync-online-export");
+        let ne = TrackSource::Plugin {
+            plugin_id: "netease".into(),
+        };
+        let qq = TrackSource::Plugin {
+            plugin_id: "qq".into(),
+        };
+        let kg = TrackSource::Plugin {
+            plugin_id: "kugou".into(),
+        };
+        db.upsert_track(&make_track("netease:fav", ne.clone(), None)).unwrap();
+        db.upsert_track(&make_track("local:fav", TrackSource::Local, None)).unwrap();
+        db.upsert_track(&make_track("netease:qq:inpl", ne.clone(), None)).unwrap();
+        db.upsert_track(&make_track("qq:inpl", qq, None)).unwrap();
+        db.upsert_track(&make_track("netease:orphan", ne, None)).unwrap();
+        db.upsert_track(&make_track("netease:kg:orphan", kg, None)).unwrap();
+
+        db.add_to_playlist("favorites", &["netease:fav".into(), "local:fav".into()])
+            .unwrap();
+        let pl = db.create_playlist("引用").unwrap();
+        db.add_to_playlist(
+            &pl.id,
+            &[
+                "netease:qq:inpl".into(),
+                "qq:inpl".into(),
+                "local:fav".into(),
+            ],
+        )
+        .unwrap();
+
+        let rows = db.sync_export_plugin_tracks().unwrap();
+        let mut ids: Vec<String> = rows.iter().map(|t| t.id.clone()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["netease:fav", "netease:qq:inpl", "qq:inpl"],
+            "只导出被收藏或用户歌单引用的在线曲目，本地曲目与孤立缓存不导出"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

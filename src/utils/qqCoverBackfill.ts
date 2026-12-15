@@ -16,6 +16,7 @@
  */
 
 import { library as libraryApi, plugins as pluginApi } from "@/api/ipc";
+import { onlineAllowed } from "@/utils/onlineAccess";
 import { useLibraryStore } from "@/stores/library";
 
 const MARK_KEY = "leonmusic.qqCoverBackfill.v1";
@@ -51,6 +52,9 @@ async function doBackfill(force: boolean): Promise<BackfillResult> {
       // 隐私模式 / 禁用存储：照常补一次，只是不记忆
     }
   }
+
+  // 未登录同步账号时不发在线请求；登录后下次启动或手动触发再补
+  if (!onlineAllowed()) return { playlists: 0, tracks: 0, skipped: true };
 
   const store = useLibraryStore();
   const targets = store.playlists.filter((p) =>

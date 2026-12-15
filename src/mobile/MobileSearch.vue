@@ -1,15 +1,18 @@
 <script setup lang="ts">
 /** 移动端搜索页：返回 + 圆角搜索框 + 取消、音源 chip、KA 风格结果行。
  *  逻辑与桌面 Search.vue 一致（同一批 IPC），只是布局换成移动版。 */
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 
 import Icon from "@/components/Icon.vue";
+import OnlineLockCard from "@/components/OnlineLockCard.vue";
 import MobileTrackRow from "@/mobile/MobileTrackRow.vue";
 import { errorText, plugins as pluginApi } from "@/api/ipc";
+import { useAccountSyncStore } from "@/stores/accountSync";
 import { useLibraryStore } from "@/stores/library";
 import { usePlayerStore } from "@/stores/player";
 import { useSettingsStore } from "@/stores/settings";
 import { useUiStore } from "@/stores/ui";
+import { ONLINE_LOGIN_TIP } from "@/utils/onlineAccess";
 import type { PluginInfo, Track } from "@/types";
 
 const props = defineProps<{ initialKeyword?: string }>();
@@ -19,6 +22,9 @@ const player = usePlayerStore();
 const library = useLibraryStore();
 const settingsStore = useSettingsStore();
 const ui = useUiStore();
+const sync = useAccountSyncStore();
+/** 在线音源门禁：未登录同步账号时只显示锁定卡，不发搜索请求 */
+const canOnline = computed(() => sync.loggedIn);
 
 const keyword = ref(props.initialKeyword ?? "");
 /** 与桌面首页 / 桌面搜索页共享同一份音源状态，并受「记住搜索平台」控制 */
@@ -70,6 +76,10 @@ function onSourceChange(id: string) {
 async function search(reset = true) {
   const q = keyword.value.trim();
   if (!q) return;
+  if (!canOnline.value) {
+    ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+    return;
+  }
   if (!activePlugin.value) {
     ui.toast("还没有可用的音源插件", "error");
     return;
@@ -93,6 +103,10 @@ async function search(reset = true) {
 }
 
 async function play(t: Track) {
+  if (!canOnline.value) {
+    ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+    return;
+  }
   const i = results.value.findIndex((x) => x.id === t.id);
   ui.toast("正在解析播放地址…");
   await player.playTracks(results.value, Math.max(0, i));
@@ -108,9 +122,8 @@ async function fav(t: Track) {
   }
 }
 
-function more(t: Track) {
-  void player.addToQueue([t], false);
-  ui.toast(`「${t.title}」已加入队列`);
+async function more(t: Track) {
+  if (await player.addToQueue([t], false)) ui.toast(`「${t.title}」已加入队列`);
 }
 
 async function loadMore() {
@@ -123,6 +136,16 @@ function clear() {
   results.value = [];
   inputEl.value?.focus();
 }
+
+// 登录 / 退出同步账号时切换在线结果：登录后自动补搜当前关键词，退出后清空
+watch(canOnline, (on) => {
+  if (on) {
+    if (keyword.value.trim()) void search();
+  } else {
+    results.value = [];
+    page.value = 1;
+  }
+});
 </script>
 
 <template>
@@ -164,6 +187,12 @@ function clear() {
       </button>
     </div>
 
+    <OnlineLockCard
+      v-if="!canOnline"
+      compact
+      description="搜索、歌词与播放在线歌曲需要登录 LeonMusic 同步账号；本地曲库、歌单和本地歌曲不受影响。"
+    />
+    <template v-else>
     <div v-if="results.length" class="rows">
       <MobileTrackRow
         v-for="(t, i) in results"
@@ -182,6 +211,7 @@ function clear() {
       <div>{{ keyword.trim() ? (loading ? "搜索中…" : "没有找到结果") : "输入关键词开始搜索" }}</div>
       <button v-if="keyword.trim() && !loading" class="m-chip on" @click="search()">重新搜索</button>
     </div>
+    </template>
   </div>
 </template>
 

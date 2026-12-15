@@ -21,6 +21,8 @@ export interface Toast {
   id: number;
   text: string;
   kind: "info" | "error" | "success";
+  /** 重点提示：实色底 + 图标 + 更长停留（用于同步结果这类需要明确反馈的提示）。 */
+  strong?: boolean;
 }
 
 export const useUiStore = defineStore("ui", () => {
@@ -41,12 +43,20 @@ export const useUiStore = defineStore("ui", () => {
     page.value = "settings";
   }
 
-  function toast(text: string, kind: Toast["kind"] = "info") {
+  function toast(
+    text: string,
+    kind: Toast["kind"] = "info",
+    opts: { strong?: boolean; duration?: number } = {},
+  ) {
     const id = ++seq;
-    toasts.value.push({ id, text, kind });
-    setTimeout(() => {
-      toasts.value = toasts.value.filter((t) => t.id !== id);
-    }, 3600);
+    const strong = !!opts.strong;
+    toasts.value.push({ id, text, kind, strong });
+    setTimeout(
+      () => {
+        toasts.value = toasts.value.filter((t) => t.id !== id);
+      },
+      opts.duration ?? (strong ? 4500 : 3600),
+    );
   }
 
   function toggleQueue() {

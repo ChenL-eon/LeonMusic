@@ -10,6 +10,7 @@ mod player;
 mod playlist;
 mod plugin;
 mod settings;
+mod sync;
 mod update;
 
 pub use app::*;
@@ -19,4 +20,5 @@ pub use player::*;
 pub use playlist::*;
 pub use plugin::*;
 pub use settings::*;
+pub use sync::*;
 pub use update::*;

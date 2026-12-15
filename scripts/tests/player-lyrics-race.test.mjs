@@ -82,6 +82,8 @@ function load(relative, mocks = {}) {
 
 function freshStore() {
   setActivePinia(createPinia());
+  // 本文件测的是已登录同步账号时的歌词请求竞争；未登录门禁另行处理
+  load("src/utils/onlineAccess.ts").setOnlineAccess(true);
   // 缓存里已有模块，但 defineStore 的实例由 pinia 决定，换 pinia 就是新实例
   const { usePlayerStore } = load("src/stores/player.ts");
   localCalls = [];

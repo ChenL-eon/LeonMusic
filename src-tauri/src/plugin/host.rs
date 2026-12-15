@@ -277,12 +277,54 @@ impl PluginManager {
         let config = self.config_of(plugin_id);
         let func = func.to_string();
         let id = plugin_id.to_string();
-        let fail_id = id.clone();
+        let join_fail_id = id.clone();
 
         tauri::async_runtime::spawn_blocking(move || {
-            js_runtime::call_function(&script, &func, &args, config)
-                // 用 detail() 而不是 Display：否则会拼成 `plugin: emby: plugin: ...`
-                .map_err(|e| AppError::Plugin(format!("{id}: {}", e.detail())))
+            let fail_id = id.clone();
+            // boa 的 JSON.parse 会把文本包进括号后按 JS 脚本递归下降解析；
+            // debug 构建下单层栈帧很大，默认 2MB 的阻塞线程栈解析 QQ 搜索
+            // 响应会直接栈溢出（Android 上表现为 SIGSEGV 闪退）。这里把
+            // 每次 JS 调用放到独立的大栈线程里执行，Android / Windows 一致。
+            const JS_STACK_BYTES: usize = 16 * 1024 * 1024;
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let spawned = std::thread::Builder::new()
+                .name(format!("plugin-js-{func}"))
+                .stack_size(JS_STACK_BYTES)
+                .spawn(move || {
+                    let out = js_runtime::call_function(&script, &func, &args, config)
+                        // 用 detail() 而不是 Display：否则会拼成 `plugin: emby: plugin: ...`
+                        .map_err(|e| AppError::Plugin(format!("{id}: {}", e.detail())));
+                    let _ = tx.send(out);
+                });
+            let handle = match spawned {
+                Ok(h) => h,
+                Err(e) => {
+                    return Err(AppError::Plugin(format!(
+                        "{fail_id}: 无法启动插件线程: {e}"
+                    )));
+                }
+            };
+            let result = rx.recv();
+            // join 后拿 panic 载荷：boa 的平台断言 / 数组越界之类，
+            // 只留第一行有用，后面全是 unwinding 栈噪声。
+            let panic = match handle.join() {
+                Ok(()) => None,
+                Err(payload) => {
+                    let raw = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    Some(raw.lines().next().unwrap_or("").trim().to_string())
+                }
+            };
+            match (result, panic) {
+                (Ok(out), _) => out,
+                (Err(_), Some(first)) => Err(AppError::Plugin(format!(
+                    "{fail_id}: 插件执行崩溃: {first}"
+                ))),
+                _ => Err(AppError::Plugin(format!("{fail_id}: 插件任务被中断"))),
+            }
         })
         .await
         .map_err(|e| {
@@ -290,10 +332,10 @@ impl PluginManager {
             // 失败只有两种：任务被取消、或脚本 panic。panic 载荷里只有第一行
             // 有用（boa 的平台断言、数组越界之类），后面全是 unwinding 栈噪声。
             let tauri::Error::JoinError(join) = e else {
-                return AppError::plugin(format!("{fail_id}: 插件任务被中断"));
+                return AppError::plugin(format!("{join_fail_id}: 插件任务被中断"));
             };
             if !join.is_panic() {
-                return AppError::plugin(format!("{fail_id}: 插件任务被中断"));
+                return AppError::plugin(format!("{join_fail_id}: 插件任务被中断"));
             }
             let payload = join.into_panic();
             let raw = payload
@@ -302,7 +344,7 @@ impl PluginManager {
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_default();
             let first = raw.lines().next().unwrap_or("").trim();
-            AppError::plugin(format!("{fail_id}: 插件执行崩溃: {first}"))
+            AppError::plugin(format!("{join_fail_id}: 插件执行崩溃: {first}"))
         })?
     }
 

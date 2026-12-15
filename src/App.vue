@@ -19,6 +19,7 @@ import Search from "@/views/Search.vue";
 import SettingsView from "@/views/Settings.vue";
 import MobileShell from "@/mobile/MobileShell.vue";
 import { app as appApi, player as playerApi } from "@/api/ipc";
+import { useAccountSyncStore } from "@/stores/accountSync";
 import { useLibraryStore } from "@/stores/library";
 import { usePlayerStore } from "@/stores/player";
 import { useSettingsStore } from "@/stores/settings";
@@ -30,6 +31,7 @@ const ui = useUiStore();
 const player = usePlayerStore();
 const library = useLibraryStore();
 const settingsStore = useSettingsStore();
+const accountSync = useAccountSyncStore();
 
 const booting = ref(true);
 /** 遮罩内容延迟出现：初始化真的超过 150ms 才显示 spinner。
@@ -86,6 +88,8 @@ onMounted(async () => {
   try {
     // 首屏只依赖「设置（主题/默认音源）」与「播放器状态（播放条）」。
     await settingsStore.init();
+    // 同步账号：恢复登录态并在后台拉取云端数据，不阻塞首屏
+    void accountSync.init().catch((e) => console.error(e));
     // 曲库是启动里最重的一步（最多 200 首 Track 要过 IPC），不再挡首屏：
     // 与播放器并行，首页用 library.ready 自己显示骨架，数据到了直接填充。
     library
@@ -201,8 +205,17 @@ async function toggleLyricWindow() {
 
     <div class="toasts">
       <transition-group name="fade">
-        <div v-for="t in ui.toasts" :key="t.id" class="toast" :class="t.kind">
-          {{ t.text }}
+        <div
+          v-for="t in ui.toasts"
+          :key="t.id"
+          class="toast"
+          :class="[t.kind, { strong: t.strong }]"
+          :role="t.strong ? 'status' : undefined"
+        >
+          <span v-if="t.strong" class="toast-ico" aria-hidden="true">
+            {{ t.kind === "error" ? "!" : "✓" }}
+          </span>
+          <span class="toast-text">{{ t.text }}</span>
         </div>
       </transition-group>
     </div>
@@ -272,6 +285,9 @@ async function toggleLyricWindow() {
   align-items: center;
 }
 .toast {
+  display: flex;
+  align-items: center;
+  gap: 9px;
   padding: 9px 18px;
   border-radius: 999px;
   font-size: 12.5px;
@@ -290,6 +306,49 @@ async function toggleLyricWindow() {
 .toast.success {
   color: var(--accent-2);
 }
+/* 重点提示（同步成功 / 失败）：实色底、白字加粗、带图标，明显比普通 toast 醒目 */
+.toast.strong {
+  padding: 11px 22px 11px 14px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  color: #fff;
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.18);
+  backdrop-filter: none;
+  box-shadow:
+    0 14px 34px rgba(0, 0, 0, 0.32),
+    0 3px 10px rgba(0, 0, 0, 0.2);
+}
+.toast-ico {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 800;
+  line-height: 1;
+  text-shadow: none;
+}
+.toast-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.toast.strong.success {
+  background: linear-gradient(135deg, #22c55e, #15803d);
+  color: #fff;
+  border-color: transparent;
+}
+.toast.strong.error {
+  background: linear-gradient(135deg, #f05252, #c81e1e);
+  color: #fff;
+  border-color: transparent;
+}
 
 @media (max-width: 860px) {
   .toasts {
@@ -301,6 +360,10 @@ async function toggleLyricWindow() {
   .toast {
     font-size: 12px;
     padding: 8px 16px;
+  }
+  .toast.strong {
+    font-size: 13px;
+    padding: 10px 18px 10px 12px;
   }
 }
 </style>

@@ -249,6 +249,20 @@ pub struct Playlist {
     pub system: bool,
 }
 
+/// 账号同步用的歌单（含原始 track id 列表，允许含本机不存在的跨设备 id）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPlaylist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub track_ids: Vec<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricWord {

@@ -300,6 +300,11 @@ pub fn run() {
             commands::playlist_replace_tracks,
             // net / misc
             commands::resolve_redirect,
+            // 账号同步（与 LeonMusic Web 共用账号）
+            commands::sync_request,
+            commands::sync_export_playlists,
+            commands::sync_import_playlists,
+            commands::sync_export_online_tracks,
             // plugin
             commands::plugin_list,
             commands::plugin_set_enabled,

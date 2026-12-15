@@ -18,6 +18,7 @@ import { useLibraryStore } from "@/stores/library";
 import { usePlayerStore } from "@/stores/player";
 import { useSettingsStore } from "@/stores/settings";
 import { useUiStore, type Page } from "@/stores/ui";
+import { playlistMenu } from "@/utils/playlistMenu";
 import "@/mobile/mobile.css";
 
 defineProps<{ booting: boolean; showBoot: boolean; bootError: string }>();
@@ -159,6 +160,23 @@ const listTracks = computed(() => {
   return [];
 });
 
+/** 打开过歌单详情后，歌单被删除（activePlaylist 变回 null）时退回上一级，
+ *  避免停留在「我的歌单」网格（移动端网格没有新建/管理入口）。 */
+let hadActivePlaylist = false;
+watch(
+  () => library.activePlaylist,
+  (p) => {
+    if (p) {
+      hadActivePlaylist = true;
+      return;
+    }
+    if (hadActivePlaylist) {
+      hadActivePlaylist = false;
+      if (ui.page === "playlist") back();
+    }
+  },
+);
+
 function openSearch(keyword?: string) {
   pushNav({ searchKey: searchKey.value, searchKeyword: searchKeyword.value });
   searchKeyword.value = keyword ?? "";
@@ -170,6 +188,21 @@ function openSub(page: Page) {
   pushNav();
   listKind.value = null;
   ui.go(page);
+}
+
+/** 移动端歌单详情：桌面视图的头部（含播放全部 / 删除按钮）在窄屏被隐藏，
+ *  这里在二级页标题栏补上同样的操作。 */
+function askDeletePlaylist() {
+  const p = library.activePlaylist;
+  if (!p || p.system) return;
+  playlistMenu.playlist = p;
+  playlistMenu.mode = "delete";
+  playlistMenu.x = 0;
+  playlistMenu.y = 0;
+}
+
+async function playPlaylist() {
+  if (await player.playAllTracks(library.playlistTracks)) ui.toast("已开始播放");
 }
 
 function openList(kind: ListKind) {
@@ -266,6 +299,27 @@ function navigate(tab: MobileTab, record = true) {
               <Icon name="chevron" :size="22" class="back-chev" />
             </button>
             <b>{{ subTitle }}</b>
+            <button
+              v-if="ui.page === 'playlist' && library.activePlaylist"
+              class="m-icon sub-play"
+              aria-label="播放全部"
+              :disabled="!library.playlistTracks.length"
+              @click="playPlaylist"
+            >
+              <Icon name="play" :size="19" filled />
+            </button>
+            <button
+              v-if="
+                ui.page === 'playlist' &&
+                library.activePlaylist &&
+                !library.activePlaylist.system
+              "
+              class="m-icon sub-del"
+              aria-label="删除歌单"
+              @click="askDeletePlaylist"
+            >
+              <Icon name="trash" :size="20" />
+            </button>
           </div>
           <div class="m-sub-body">
             <KeepAlive :max="4">
@@ -358,9 +412,20 @@ html[data-custom-bg] .m-sub::before {
 }
 .m-sub-head b {
   font-size: 16px;
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.sub-del {
+  color: var(--text-2);
+}
+.sub-play {
+  color: var(--accent);
+}
+.sub-play:disabled {
+  opacity: 0.4;
 }
 .back-chev {
   transform: rotate(180deg);

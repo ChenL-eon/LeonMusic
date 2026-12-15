@@ -8,14 +8,18 @@
  * 支持一键同步收藏、把云端歌单导入为本地歌单（导入记录持久存在 remoteKey 上，
  * 重复导入会先弹确认）；也支持直接粘贴网易云歌单分享链接导入（免登录）。
  */
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref } from "vue";
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from "vue";
 
 import CoverArt from "@/components/CoverArt.vue";
 import Icon from "@/components/Icon.vue";
+import OnlineLockCard from "@/components/OnlineLockCard.vue";
+import SyncAccountCard from "@/components/SyncAccountCard.vue";
 import { errorText, library as libraryApi, net as netApi, playlist as playlistApi, plugins as pluginApi } from "@/api/ipc";
 import type { PluginAccount, PluginInfo, RemotePlaylistMeta } from "@/types";
 import { neteasePlaylistIdFromUrl, parsePlaylistLink, qqPlaylistIdFromUrl } from "@/utils/playlistLink";
+import { onlineAllowed, ONLINE_LOGIN_TIP } from "@/utils/onlineAccess";
 import { backfillQqCovers } from "@/utils/qqCoverBackfill";
+import { useAccountSyncStore } from "@/stores/accountSync";
 import { useLibraryStore } from "@/stores/library";
 import { usePlayerStore } from "@/stores/player";
 import { useSettingsStore } from "@/stores/settings";
@@ -25,6 +29,16 @@ const store = useSettingsStore();
 const ui = useUiStore();
 const library = useLibraryStore();
 const player = usePlayerStore();
+const sync = useAccountSyncStore();
+/** 在线音源门禁：未登录 LeonMusic 同步账号时，插件账号登录与在线歌单功能全部锁住 */
+const canOnline = computed(() => sync.loggedIn);
+
+/** 未登录同步账号时拦下在线插件相关操作（扫码 / 验证码 / Cookie 登录、歌单导入等） */
+function guardOnline(): boolean {
+  if (canOnline.value) return true;
+  ui.toast(ONLINE_LOGIN_TIP, "error", { strong: true });
+  return false;
+}
 
 const BLANK_ACCOUNT: PluginAccount = {
   loggedIn: false,
@@ -89,8 +103,15 @@ async function refreshAccount(id: string) {
   await loadCloudIfLoggedIn(id);
 }
 
-/** 没 cookie 就不用发请求了：那一定是未登录 */
+/** 未登录同步账号时不查插件账号、不拉云端歌单（并发请求都省掉） */
 async function loadAccounts() {
+  if (!canOnline.value) {
+    for (const p of loginPlugins.value) {
+      accounts[p.manifest.id] = { ...BLANK_ACCOUNT };
+      resetCloud(p.manifest.id);
+    }
+    return;
+  }
   for (const p of loginPlugins.value) {
     if (!p.config.cookie) accounts[p.manifest.id] = { ...BLANK_ACCOUNT };
     else await refreshAccount(p.manifest.id);
@@ -98,6 +119,7 @@ async function loadAccounts() {
 }
 
 async function openLogin(p: PluginInfo) {
+  if (!guardOnline()) return;
   login.id = p.manifest.id;
   login.name = p.manifest.name;
   login.key = "";
@@ -156,6 +178,12 @@ function stopPolling() {
 
 async function poll() {
   if (polling || !login.id || !login.key) return;
+  if (!onlineAllowed()) {
+    // 扫码过程中同步账号退出 / 登录过期：立刻停掉轮询并收起弹层
+    stopPolling();
+    closeLogin();
+    return;
+  }
   polling = true;
   const id = login.id;
   try {
@@ -208,6 +236,7 @@ function closeLogin() {
 // ---------------------------------------------------------------------------
 
 function openCookieLogin(p: PluginInfo) {
+  if (!guardOnline()) return;
   closeLogin();
   cookieLogin.id = p.manifest.id;
   cookieLogin.name = p.manifest.name;
@@ -226,6 +255,7 @@ function switchToCookie() {
 }
 
 async function submitCookieLogin() {
+  if (!guardOnline()) return;
   const id = cookieLogin.id;
   const raw = cookieLogin.text
     .trim()
@@ -279,6 +309,7 @@ const captchaLogin = reactive({
 let captchaTimer: number | undefined;
 
 function openCaptchaLogin(p: PluginInfo) {
+  if (!guardOnline()) return;
   closeLogin();
   closeCookieLogin();
   captchaLogin.id = p.manifest.id;
@@ -315,6 +346,7 @@ function captchaHint(msg: string, err: boolean) {
 }
 
 async function sendCaptcha() {
+  if (!guardOnline()) return;
   const id = captchaLogin.id;
   if (captchaLogin.sending || captchaLogin.countdown > 0) return;
   if (!captchaPhoneOk()) {
@@ -349,6 +381,7 @@ async function sendCaptcha() {
 }
 
 async function submitCaptchaLogin() {
+  if (!guardOnline()) return;
   const id = captchaLogin.id;
   const phone = captchaLogin.phone.trim();
   const captcha = captchaLogin.captcha.trim();
@@ -428,6 +461,7 @@ const hasQqImported = computed(() =>
   library.playlists.some((p) => (p.remoteKey ?? "").startsWith("netease:qq:")),
 );
 async function runBackfill() {
+  if (!guardOnline()) return;
   if (backfilling.value) return;
   backfilling.value = true;
   try {
@@ -490,6 +524,7 @@ async function fetchCloudDetail(pluginId: string, cloudId: string, hint: string)
 
 /** 「我喜欢的音乐」→ 本地收藏：只补差集，已收藏的不动 */
 async function syncLiked(pluginId: string, liked: RemotePlaylistMeta) {
+  if (!guardOnline()) return;
   if (importing.value) return;
   importing.value = liked.id;
   try {
@@ -516,6 +551,7 @@ async function syncLiked(pluginId: string, liked: RemotePlaylistMeta) {
 /** 云端歌单 → 本地歌单（新建，允许同名）。
  *  先弹确认的场景：本地已经有这个云端歌单的导入记录（remoteKey 命中）。 */
 function requestImport(pluginId: string, meta: RemotePlaylistMeta) {
+  if (!guardOnline()) return;
   if (importing.value) return;
   if (importedKeys.value.has(`${pluginId}:${meta.id}`)) {
     pendingImport.value = { pluginId, cloudId: meta.id, label: `「${meta.name}」` };
@@ -542,7 +578,8 @@ async function importCore(
   cloudId: string,
   label: string,
   mode: "create" | "overwrite" = "create",
-) {
+): Promise<void> {
+  if (!guardOnline()) return;
   if (importing.value) return;
   importing.value = cloudId;
   try {
@@ -594,6 +631,7 @@ async function importCore(
  *  播放时按歌名 + 歌手走第三方解析链。
  *  酷狗 / 酷我 / 咪咕 / B 站只识别平台：接口签名与风控各不相同，尚未适配。 */
 async function importFromLink(pluginId: string) {
+  if (!guardOnline()) return;
   const raw = linkImport.text.trim();
   if (!raw || importing.value) return;
   let parsed = parsePlaylistLink(raw);
@@ -661,6 +699,7 @@ async function importFromLink(pluginId: string) {
 
 /** 直接播放云端歌单（不落库） */
 async function playCloudPlaylist(pluginId: string, meta: RemotePlaylistMeta) {
+  if (!guardOnline()) return;
   try {
     const detail = await pluginApi.cloudPlaylist(pluginId, meta.id);
     if (!detail.tracks.length) {
@@ -677,6 +716,21 @@ async function playCloudPlaylist(pluginId: string, meta: RemotePlaylistMeta) {
 onMounted(async () => {
   if (!store.loaded) await store.init();
   await loadAccounts();
+});
+
+// 同步账号登录 / 退出时：登录后加载平台账号与云端歌单；退出后收起所有弹层并清空
+watch(canOnline, async (on) => {
+  if (on) {
+    if (!store.loaded) await store.init();
+    await loadAccounts();
+  } else {
+    stopPolling();
+    closeLogin();
+    closeCookieLogin();
+    closeCaptchaLogin();
+    pendingImport.value = null;
+    await loadAccounts(); // 未登录分支会重置账号状态 / 云端歌单
+  }
 });
 
 onBeforeUnmount(stopPolling);
@@ -707,11 +761,25 @@ onActivated(() => {
       <div class="badge"><Icon name="user" :size="28" /></div>
       <div>
         <h1 class="page-title">账号与登录</h1>
-        <p class="page-sub">登录在线音源账号，播放账号权限内的完整曲目</p>
+        <p class="page-sub">
+          {{
+            canOnline
+              ? "登录在线音源账号，播放账号权限内的完整曲目"
+              : "未登录同步账号：先在上方登录 LeonMusic 同步账号"
+          }}
+        </p>
       </div>
     </header>
 
     <div class="body scroll">
+      <SyncAccountCard />
+
+      <OnlineLockCard
+        v-if="!canOnline"
+        :action="false"
+        description="登录上方「LeonMusic 同步账号」后，才能在这里登录网易云 / QQ 等在线音源账号、导入在线歌单，并使用在线搜索与播放。"
+      />
+      <template v-else>
       <div v-if="!loginPlugins.length" class="empty">
         <div class="big">👤</div>
         <div>当前没有支持账号登录的音源插件</div>
@@ -878,6 +946,7 @@ onActivated(() => {
           Cookie 等同账号凭据，只保存在本机，点「退出登录」即可清除，请勿外发。
         </div>
       </div>
+      </template>
     </div>
 
     <!-- 扫码登录弹层。二维码是宿主渲染的 SVG，直接 v-html 即可 -->

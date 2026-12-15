@@ -9,6 +9,7 @@ import { computed, ref } from "vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import { EVT, library, on, playlist as playlistApi, plugins as pluginApi } from "@/api/ipc";
+import { onlineAccess, onlineAllowed } from "@/utils/onlineAccess";
 import type { Playlist, Track } from "@/types";
 
 export const useLibraryStore = defineStore("library", () => {
@@ -48,7 +49,13 @@ export const useLibraryStore = defineStore("library", () => {
   /** 红心按钮的显示集合：本地收藏 ∪ 云端红心。
    *  列表组件只拿到一个 Set，它必须和 `isFav()` 完全一致，否则会出现
    *  「图标是空心、点一下却是在取消」的错位。 */
-  const favoriteIds = computed(() => new Set([...localFavoriteIds.value, ...cloudLiked.value]));
+  const favoriteIds = computed(() => {
+    const local = localFavoriteIds.value;
+    // 未登录同步账号时在线红心不可用：不采信退出前残留的 cloudLiked，
+    // 否则取消本地收藏后红心图标仍亮着（favoriteIds 里还留着它）。
+    if (!onlineAccess.value) return local;
+    return new Set([...local, ...cloudLiked.value]);
+  });
 
   const unlisteners: UnlistenFn[] = [];
   /** 并发兜底：启动时 App 与页面可能同时调用 init，共享同一个请求，
@@ -197,6 +204,7 @@ export const useLibraryStore = defineStore("library", () => {
   /** 切歌时刷新云端红心状态（轻量：一次账号红心 id 列表查询）。 */
   async function refreshCloudLiked(t: Track | null): Promise<void> {
     if (!t || t.source.kind !== "plugin" || !t.pluginTrackId) return;
+    if (!onlineAllowed()) return;
     try {
       const r = await pluginApi.isLiked(t.source.pluginId, t.pluginTrackId);
       cloudMark(t.id, r.loggedIn && r.liked);
@@ -239,6 +247,11 @@ export const useLibraryStore = defineStore("library", () => {
 
     // 本地曲目：只有本地收藏这一套状态
     if (t.source.kind !== "plugin" || !t.pluginTrackId) {
+      return setLocalFavorite(t.id, want);
+    }
+    if (!onlineAllowed()) {
+      // 未登录时不能再向音源加红心；已经收藏过的允许只取消本地收藏（不触碰云端）
+      if (want) throw new Error("在线歌曲需要登录 LeonMusic 同步账号后收藏");
       return setLocalFavorite(t.id, want);
     }
 
@@ -315,6 +328,7 @@ export const useLibraryStore = defineStore("library", () => {
   ): Promise<{ added: number; removed: number; total: number } | null> {
     const p = playlists.value.find((x) => x.id === id);
     if (!p?.remoteKey) return null;
+    if (!onlineAllowed()) throw new Error("更新在线歌单需要登录 LeonMusic 同步账号后使用");
     const sep = p.remoteKey.indexOf(":");
     if (sep <= 0) return null;
     const pluginId = p.remoteKey.slice(0, sep);

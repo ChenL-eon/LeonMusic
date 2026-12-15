@@ -21,9 +21,17 @@ function play(_t: Track, i: number) {
   void player.playList(favorites.value, i);
 }
 
+async function toggleFav(t: Track) {
+  try {
+    const on = await library.toggleFavorite(t);
+    ui.toast(on ? "已加入我喜欢的音乐" : "已取消喜欢", "success");
+  } catch (e) {
+    ui.toast(e instanceof Error ? e.message : "收藏失败", "error");
+  }
+}
+
 async function addQueue(t: Track) {
-  await player.addToQueue([t], false);
-  ui.toast("已加入队列");
+  if (await player.addToQueue([t], false)) ui.toast("已加入队列");
 }
 </script>
 
@@ -36,7 +44,7 @@ async function addQueue(t: Track) {
       <div>
         <h1 class="page-title">我喜欢的音乐</h1>
         <p class="page-sub">{{ favorites.length }} 首</p>
-        <button class="btn primary" :disabled="!favorites.length" @click="player.playList(favorites, 0)">
+        <button class="btn primary" :disabled="!favorites.length" @click="player.playAllTracks(favorites)">
           <Icon name="play" :size="15" filled /> 播放全部
         </button>
       </div>
@@ -49,10 +57,10 @@ async function addQueue(t: Track) {
         :favorite-ids="library.favoriteIds"
         empty-text="点歌曲右侧的心形收藏"
         @play="play"
-        @favorite="(t) => library.toggleFavorite(t)"
+        @favorite="toggleFav"
         @add-queue="addQueue"
         @add-playlist="addQueue"
-        @remove="(t) => library.toggleFavorite(t)"
+        @remove="toggleFav"
       />
     </div>
   </div>
