@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 沉浸式播放页（全屏覆盖层）：封面模糊背景 + 封面/歌词分页 + 5 键控制栏。
  *  参考 KA Music 的 PlayerPage：从右侧滑入、下拉或点箭头关闭。 */
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { storeToRefs } from "pinia";
 
 import CoverArt from "@/components/CoverArt.vue";
@@ -69,8 +69,79 @@ async function fetchLyrics() {
 }
 
 function seekLine(l: LyricLine) {
+  // 点某行 = 想听这句，恢复跟随（currentIndex 变化后 watch 会滚过去）
+  follow.value = true;
+  clearResume();
   void player.seek(l.startMs);
 }
+
+/* ---------------- 歌词自动跟随 ----------------
+ * 和桌面歌词页（LyricView）同一套规则：当前行滚到视口 38% 处；
+ * 手指碰歌词区暂停跟随，松手 4s 后自动追回，点某行立即恢复。 */
+const lyricPane = ref<HTMLElement | null>(null);
+const lineEls = ref<HTMLElement[]>([]);
+const follow = ref(true);
+const RESUME_DELAY = 4000;
+let resumeTimer: number | undefined;
+
+function setLineRef(el: Element | null, i: number) {
+  if (el) lineEls.value[i] = el as HTMLElement;
+  else delete lineEls.value[i];
+}
+
+function scrollToActive(behavior: ScrollBehavior = "smooth") {
+  const vp = lyricPane.value;
+  if (!vp) return;
+  const el = lineEls.value[currentLineIndex.value];
+  if (!el) return;
+  // 用 rect 差值算，避免 offsetParent 随布局变化算错
+  const delta = el.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+  const top = vp.scrollTop + delta - vp.clientHeight * 0.38 + el.clientHeight / 2;
+  vp.scrollTo({ top: Math.max(0, top), behavior });
+}
+
+function clearResume() {
+  if (resumeTimer !== undefined) {
+    window.clearTimeout(resumeTimer);
+    resumeTimer = undefined;
+  }
+}
+
+/** 手指按下：先别抢滚动权 */
+function pauseFollow() {
+  follow.value = false;
+  clearResume();
+}
+
+/** 松手 4s 后恢复跟随（期间若用户又点了某行，seekLine 会提前恢复） */
+function scheduleResume() {
+  clearResume();
+  resumeTimer = window.setTimeout(() => {
+    resumeTimer = undefined;
+    follow.value = true;
+    scrollToActive();
+  }, RESUME_DELAY);
+}
+
+watch(currentLineIndex, async () => {
+  if (!follow.value || pane.value !== 1) return;
+  await nextTick();
+  scrollToActive();
+});
+
+// 切到歌词页 / 歌词重新加载：重置跟随并直接跳到当前行（不用平滑滚动）
+watch(
+  [pane, () => lyrics.value.lines],
+  async ([p]) => {
+    if (p !== 1) return;
+    follow.value = true;
+    clearResume();
+    await nextTick();
+    scrollToActive("auto");
+  },
+);
+
+onBeforeUnmount(clearResume);
 
 /** 手指按下的位置（null = 没在拖）。
  *
@@ -95,7 +166,10 @@ function onTouchStart(e: TouchEvent) {
 function onTouchEnd(e: TouchEvent) {
   const dx = (e.changedTouches[0]?.clientX ?? 0) - sx;
   const dy = (e.changedTouches[0]?.clientY ?? 0) - sy;
-  if (dy > 110 && dy > Math.abs(dx) * 1.4) {
+  // 歌词页内向下划是指尖往回翻上方歌词，不是「下拉关闭播放页」
+  const inLyrics =
+    pane.value === 1 && !!(e.target as Element | null)?.closest?.(".lyric-pane");
+  if (!inLyrics && dy > 110 && dy > Math.abs(dx) * 1.4) {
     emit("close");
   } else if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy)) {
     pane.value = dx < 0 ? 1 : 0;
@@ -149,11 +223,19 @@ function onTouchEnd(e: TouchEvent) {
           </div>
         </div>
 
-        <div v-else class="lyric-pane">
+        <div
+          v-else
+          ref="lyricPane"
+          class="lyric-pane"
+          @touchstart.passive="pauseFollow"
+          @touchend.passive="scheduleResume"
+          @touchcancel.passive="scheduleResume"
+        >
           <div v-if="lyrics.lines.length" class="lines">
             <button
               v-for="(l, i) in lyrics.lines"
               :key="i"
+              :ref="(el) => setLineRef(el as Element | null, i)"
               class="line"
               :class="{ cur: i === currentLineIndex }"
               @click="seekLine(l)"
