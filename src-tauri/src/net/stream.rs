@@ -41,6 +41,11 @@ const BUF_LIMIT: usize = 64 * 1024 * 1024;
 /// read 消费后保留的头部历史窗口：MediaSourceStream 的小幅回退 seek
 /// （MP4 box 解析偶尔回读）落在这窗口内就不用重开 Range 连接。
 const KEEP_WINDOW: usize = 1024 * 1024;
+/// 读超时：阻塞 reqwest 的 `read` 会按每次 read 单独计时，超时就返回错误；
+/// 单次等待 15s 没有新字节基本可判定 CDN 连接卡死，立刻续传而不是干等 2 分钟。
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 一次会话里读错误后允许续传的最大次数，避免节点持续异常时无限重连。
+const MAX_READ_RETRIES: u32 = 3;
 /// 头部历史超过这个值才触发淘汰（drain 有 memmove 成本，别每个 read 都做）。
 const TRIM_THRESHOLD: usize = 4 * 1024 * 1024;
 
@@ -443,6 +448,8 @@ fn run_download(
     // 下载，只等读端 seek（EOF 后拖回/重播）触发 restart 重开 Range 连接。
     // 旧版 EOF 后直接 return，restart 无人处理 → 读端永久卡死。
     let mut parked = false;
+    // 读超时/断流错误后的续传次数（只增不减，防止坏节点上无限重试）
+    let mut read_retries: u32 = 0;
 
     loop {
         // ---- cancel 检查（最后一个读端已释放）----
@@ -715,6 +722,27 @@ fn run_download(
             }
             Err(e) => {
                 let msg = format!("stream read: {e}");
+                // 读超时（CDN 连接卡死）/连接被重置：和「中途断开」一样从已缓冲
+                // 末尾续传，别直接让整首歌失败。之前这里一报错就退出，读者要
+                // 干等到 120s 超时才听到结果，进度条与声音全程冻结。
+                let resume_at = {
+                    let st = inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.len.and_then(|len| {
+                        let end = st.base + st.buf.len() as u64;
+                        (end < len && read_retries < MAX_READ_RETRIES).then_some(end)
+                    })
+                };
+                if let Some(resume) = resume_at {
+                    read_retries += 1;
+                    tracing::warn!(
+                        "stream read error at {resume} (retry {read_retries}/{MAX_READ_RETRIES}): {msg}; resuming for {url}"
+                    );
+                    drop(resp.take());
+                    connected = false;
+                    let mut st = inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.restart = Some(resume);
+                    continue;
+                }
                 notify(&inner, Some(msg.clone()), false);
                 if let Some(f) = on_finish.take() {
                     f(Err(AppError::net(msg.clone())));
@@ -735,7 +763,7 @@ fn open_range(
     referer: Option<&'static str>,
     start: Option<u64>,
 ) -> AppResult<(reqwest::blocking::Response, u64, Option<u64>)> {
-    let mut req = client.get(url).timeout(Duration::from_secs(120));
+    let mut req = client.get(url).timeout(STREAM_IDLE_TIMEOUT);
     if let Some(n) = start {
         req = req.header("Range", format!("bytes={n}-"));
     }
