@@ -635,42 +635,55 @@ function kuwoSearch(query) {
   return out;
 }
 
-/** 歌名+歌手严格匹配（复用咪咕那套 gdCandidateMatches），并优先选时长对得上的候选：
+/** 歌名+歌手严格匹配（复用咪咕那套 gdCandidateMatches），返回所有候选：
  *  酷我同一首歌常同时有「15 秒片段」「Live」「未定义」等条目，只按名字取会挑中片段。
+ *  同曲还常有多个版权名目（如《到时说爱我》有「茜拉」和「茜拉 (Shila Amzah)」两条），
+ *  前一条 BD 只下发 128k MP3 / 残缺版本，后一条才是完整 FLAC —— 所以不能只取第一个，
+ *  取链失败时要继续试后面的候选（见 bodianResolve）。
  *  搜索走的是 bd-api 同域，服务挂了每首都会白等一次 4s 超时——这里冷却 2 分钟。 */
-function kuwoMatch(track) {
+function kuwoMatches(track) {
   var list = null;
   try {
     list = kuwoSearch(String(track.title || '') + ' ' + String(track.artist || ''));
   } catch (e) {
     bodianCooldownUntil = Date.now() + 2 * 60 * 1000;
-    return null;
+    return [];
   }
-  var hit = pickKuwo(track, list);
-  if (hit) return hit;
+  var hits = pickKuwo(track, list);
+  if (hits.length) return hits;
   if (track.title) {
     try {
       list = kuwoSearch(track.title);
     } catch (e) {
       bodianCooldownUntil = Date.now() + 2 * 60 * 1000;
-      return null;
+      return [];
     }
     return pickKuwo(track, list);
   }
-  return null;
+  return [];
 }
 
 function pickKuwo(track, list) {
   var want = Number(track.durationMs) || 0;
+  var hits = [];
   for (var i = 0; i < list.length; i++) {
     var item = list[i];
     if (!gdCandidateMatches(track, item)) continue;
     var got = Number(item.durationMs) || 0;
     // 时长信息缺失时只能信名字；有信息但差超过 20 秒 → 不是同一版本，宁缺毋滥
     if (want > 0 && got > 0 && Math.abs(got - want) > 20000) continue;
-    return item;
+    hits.push(item);
   }
-  return null;
+  if (want > 0 && hits.length > 1) {
+    // 时长最接近的排前面；差值相同保持搜索顺序（稳定排序）
+    hits.sort(function (a, b) {
+      return (
+        Math.abs((Number(a.durationMs) || 0) - want) -
+        Math.abs((Number(b.durationMs) || 0) - want)
+      );
+    });
+  }
+  return hits;
 }
 
 /** Range 0-1 探测真实文件长度，反推时长是否够整曲（拦 30/60 秒试听片段）。
@@ -777,16 +790,21 @@ function bodianAudio(id, br) {
 
 function bodianResolve(track, br) {
   if (Date.now() < bodianCooldownUntil) return null;
-  var hit = kuwoMatch(track);
-  if (!hit) return null;
+  var hits = kuwoMatches(track);
+  if (!hits.length) return null;
   if (!bodianUnlock()) return null;
-  var url = bodianAudio(hit.id, br);
-  if (!url) return null;
-  var path = url.split('?')[0].toLowerCase();
-  var declared = /\.flac$/.test(path) ? 900 : 320;
-  // 独家曲也可能只下发片段（实测 241KB ≈ 6s），长度不够就交给下一个后端
-  if (!audioLengthOk(url, declared, track.durationMs)) return null;
-  return { url: url, br: declared };
+  // 逐个候选试：首个条目可能只给 128k / 片段，换下一个同名条目才有完整高码率
+  var maxTry = Math.min(hits.length, 4);
+  for (var i = 0; i < maxTry; i++) {
+    var url = bodianAudio(hits[i].id, br);
+    if (!url) continue;
+    var path = url.split('?')[0].toLowerCase();
+    var declared = /\.flac$/.test(path) ? 900 : 320;
+    // 独家曲也可能只下发片段（实测 241KB ≈ 6s），长度不够就换下一个候选 / 下一个后端
+    if (!audioLengthOk(url, declared, track.durationMs)) continue;
+    return { url: url, br: declared };
+  }
+  return null;
 }
 
 /** GD 音乐台：直接用网易 ID 换直链。
