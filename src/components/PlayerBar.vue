@@ -448,7 +448,11 @@ onMounted(() => {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 12px 8px 10px;
+  /* 固定宽度：否则 100% 时顶部文字多一位，会把弹层/音量条撑宽，
+     80% 与 100% 下卡片宽度不一致 */
+  width: 44px;
+  box-sizing: border-box;
+  padding: 12px 6px 10px;
   border-radius: 14px;
   z-index: 30;
   cursor: default;
@@ -465,6 +469,7 @@ onMounted(() => {
 .vol-pct {
   font-size: 11px;
   color: var(--text-2);
+  font-variant-numeric: tabular-nums;
 }
 .vol-vertical {
   height: 104px;
