@@ -20,18 +20,21 @@ const props = withDefaults(
   defineProps<{
     modelValue: string;
     options: SourceOption[];
-    /** inline = 搜索框内的紧凑标签；pill = 独立搜索栏里的胶囊按钮 */
-    variant?: "inline" | "pill";
+    /** inline = 搜索框内的紧凑标签；pill = 独立搜索栏里的胶囊按钮；field = 表单整行下拉框 */
+    variant?: "inline" | "pill" | "field";
     /** 菜单相对触发按钮的对齐方向（搜索框内靠右，独立页靠左） */
     align?: "left" | "right";
     placeholder?: string;
     disabled?: boolean;
+    /** 无障碍名称（默认「搜索音源」） */
+    ariaLabel?: string;
   }>(),
   {
     variant: "pill",
     align: "left",
     placeholder: "选择音源",
     disabled: false,
+    ariaLabel: "搜索音源",
   },
 );
 
@@ -129,7 +132,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onPointerDown,
       :disabled="disabled || !options.length"
       :aria-expanded="open"
       aria-haspopup="listbox"
-      aria-label="搜索音源"
+      :aria-label="ariaLabel"
       @click="toggle"
       @keydown.down.prevent="openMenu"
       @keydown.up.prevent="openMenu"
@@ -144,7 +147,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onPointerDown,
         v-if="open"
         class="ss-menu"
         role="listbox"
-        aria-label="搜索音源"
+        :aria-label="ariaLabel"
         @keydown="onMenuKey"
       >
         <button
@@ -232,6 +235,38 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onPointerDown,
 .ss-label {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 表单里的整行下拉框：与 .sync-input 同高同圆角、同底色，宽度撑满 */
+.ss-field {
+  width: 100%;
+}
+.ss-field .ss-trigger {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.ss-field .ss-trigger:hover:not(:disabled) {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.ss-field .ss-trigger[aria-expanded="true"] {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--panel-2);
+}
+.ss-field .ss-menu {
+  top: calc(100% + 6px);
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  z-index: 90;
 }
 .ss-chev {
   flex: none;

@@ -1,14 +1,37 @@
 <script setup lang="ts">
 /** LeonMusic 同步账号卡片：与 Web 端共用的邀请码账号（设置 / 歌单 / 在线收藏曲目 / 可选网易云 Cookie）。 */
-import { computed, ref } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 
 import Icon from "@/components/Icon.vue";
+import SourceSelect from "@/components/SourceSelect.vue";
 import { useAccountSyncStore } from "@/stores/accountSync";
+
+/** 官方同步服务器（「LeonMusic」下拉项对应的地址） */
+const OFFICIAL_SERVER = "https://music.234999.xyz";
+
+const SYNC_SERVER_OPTIONS = [
+  { id: "official", name: "LeonMusic" },
+  { id: "custom", name: "自定义链接" },
+];
 
 const sync = useAccountSyncStore();
 
 const mode = ref<"login" | "register">("login");
-const serverInput = ref(sync.server);
+type ServerChoice = "official" | "custom";
+const savedServer = sync.server.trim().replace(/\/+$/, "");
+/** 没填过或填的是官方地址 → 默认选中 LeonMusic；其它地址（旧域名 / 自建）归为自定义链接 */
+const serverChoice = ref<ServerChoice>(
+  savedServer && savedServer !== OFFICIAL_SERVER ? "custom" : "official",
+);
+const customServer = ref(serverChoice.value === "custom" ? savedServer : "");
+const customInput = ref<HTMLInputElement | null>(null);
+
+// 切到「自定义链接」时直接把光标放进地址输入框，省一次点击
+watch(serverChoice, async (v) => {
+  if (v !== "custom") return;
+  await nextTick();
+  customInput.value?.focus();
+});
 const username = ref("");
 const password = ref("");
 const invite = ref("");
@@ -30,11 +53,12 @@ function switchMode(m: "login" | "register"): void {
 }
 
 async function submit(): Promise<void> {
+  const server = serverChoice.value === "official" ? OFFICIAL_SERVER : customServer.value;
   try {
     if (mode.value === "login") {
-      await sync.login(serverInput.value, username.value, password.value);
+      await sync.login(server, username.value, password.value);
     } else {
-      await sync.register(serverInput.value, username.value, password.value, invite.value);
+      await sync.register(server, username.value, password.value, invite.value);
     }
     password.value = "";
     invite.value = "";
@@ -68,15 +92,24 @@ async function onCookieToggle(e: Event): Promise<void> {
 
     <template v-if="!sync.loggedIn">
       <div class="sync-field">
-        <label for="sync-server">同步服务器</label>
+        <label>同步服务器</label>
+        <SourceSelect
+          v-model="serverChoice"
+          variant="field"
+          :options="SYNC_SERVER_OPTIONS"
+          aria-label="同步服务器"
+        />
+        <p v-if="serverChoice === 'official'" class="sync-server-url">{{ OFFICIAL_SERVER }}</p>
         <input
-          id="sync-server"
-          v-model="serverInput"
+          v-else
+          ref="customInput"
+          v-model="customServer"
           class="sync-input"
           type="url"
           inputmode="url"
           spellcheck="false"
           autocomplete="off"
+          aria-label="自定义同步服务器地址"
           placeholder="https://你的域名 或 http://127.0.0.1:5178"
         />
       </div>
@@ -214,6 +247,13 @@ async function onCookieToggle(e: Event): Promise<void> {
 .sync-field label {
   font-size: 11.5px;
   color: var(--text-2);
+}
+.sync-server-url {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-3);
+  word-break: break-all;
 }
 .sync-input {
   width: 100%;
