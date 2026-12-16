@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
     "test:contract": "node --test scripts/tests/track-source-contract.test.mjs",
-    "test:stores": "node --test scripts/tests/player-lyrics-race.test.mjs scripts/tests/library-favorite-sync.test.mjs",
+    "test:stores": "node --test scripts/tests/player-lyrics-race.test.mjs scripts/tests/player-online-gate.test.mjs scripts/tests/library-favorite-sync.test.mjs",
     "test:sync": "node --test scripts/tests/account-sync-map.test.mjs",
     "tauri": "tauri",
     "desktop:dev": "tauri dev",

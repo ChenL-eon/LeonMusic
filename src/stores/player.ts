@@ -205,8 +205,11 @@ export const usePlayerStore = defineStore("player", () => {
     return Math.max(0, Math.min(index, len - 1));
   }
 
-  async function init() {
+  /** `onlineGate: false` 用于桌面歌词窗等只读播放状态的辅助窗口：
+   *  它们不初始化同步账号，不能拿本窗的 onlineAccess 去停掉主窗口的在线播放。 */
+  async function init(opts: { onlineGate?: boolean } = {}) {
     if (ready.value) return;
+    const onlineGate = opts.onlineGate !== false;
 
     const [s, q, p] = await Promise.all([
       player.snapshot(),
@@ -229,7 +232,7 @@ export const usePlayerStore = defineStore("player", () => {
         // 在线音源登录门禁：未登录同步账号时，如果还有在线曲目被继续播放
         // （退出登录时正在播、或自动切到下一首在线曲），立即停掉并提示。
         const tp = payload.track;
-        if (tp?.source.kind === "plugin" && !onlineAllowed()) {
+        if (onlineGate && tp?.source.kind === "plugin" && !onlineAllowed()) {
           if (payload.status === "playing" || payload.status === "buffering") {
             if (lockedOnlineId !== tp.id) {
               lockedOnlineId = tp.id;

@@ -159,7 +159,8 @@ onMounted(async () => {
   // 顺序很重要：settings.init() 会把主题写回 <html data-theme>，
   // 所以「强制深色」必须放在它之后，否则歌词窗会被刷成浅色。
   document.documentElement.dataset.theme = "dark";
-  await player.init();
+  // 歌词窗只读播放状态，不初始化账号，不能参与在线门禁（否则会把主窗口播放停掉）
+  await player.init({ onlineGate: false });
   // 竖向模式下按持久化的方向恢复窗口形状（横向是默认形状，不用动）
   if (s.value.dlDirection === "vertical") {
     void applyShape("vertical");
